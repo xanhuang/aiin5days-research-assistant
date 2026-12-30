@@ -14,6 +14,7 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  UserCheck,
   X,
 } from 'lucide-react';
 import type { AgentEvent, ResearchReportRecord } from '@/types/research';
@@ -48,6 +49,8 @@ function formatAgentName(raw: string, record: ResearchReportRecord): string {
     initial_context_join: 'JoinNode',
     planner: 'Orchestrator',
     orchestrator: 'Orchestrator',
+    plan_approval_gate: 'Plan Approval',
+    human: 'Researcher',
     split_subtopics: 'Orchestrator',
     subtopic_researcher_worker: 'Sub-Agent',
     collect_findings: 'JoinNode',
@@ -100,7 +103,35 @@ function buildFallbackEvents(record: ResearchReportRecord): AgentEvent[] {
     });
   }
 
-  if (record.subtopics.length > 0) {
+  if (record.status === 'awaiting_approval') {
+    fallback.push({
+      id: 'fb-approval-wait',
+      timestamp: ts,
+      from_agent: 'planner',
+      to_agent: 'plan_approval_gate',
+      node_id: 'plan_approval_gate',
+      kind: 'approval',
+      label: 'Awaiting Human Plan Confirmation',
+      detail: 'Paused at ADK v2 RequestInput gate so you can review or customize sub-topics.',
+      status: 'running',
+    });
+  } else if (record.approval_decision?.approved) {
+    fallback.push({
+      id: 'fb-approval-done',
+      timestamp: record.approval_decision.decided_at || ts,
+      from_agent: 'plan_approval_gate',
+      to_agent: 'planner',
+      node_id: 'plan_approval_gate',
+      kind: 'approval',
+      label: record.approval_decision.edited
+        ? 'Plan Confirmed with User Edits'
+        : 'Research Plan Approved by User',
+      detail: record.approval_decision.notes || 'Resuming parallel sub-agent execution.',
+      status: 'completed',
+    });
+  }
+
+  if (record.subtopics.length > 0 && record.status !== 'awaiting_approval') {
     record.subtopics.forEach((sub, idx) => {
       fallback.push({
         id: `fb-del-${sub.id}`,
@@ -176,6 +207,8 @@ function getKindMeta(kind: string) {
   switch (kind) {
     case 'delegate':
       return { icon: GitBranch, color: 'text-[#1A73E8] bg-blue-50 border-blue-200/80' };
+    case 'approval':
+      return { icon: UserCheck, color: 'text-indigo-700 bg-indigo-50 border-indigo-200/80' };
     case 'search':
       return { icon: Search, color: 'text-teal-700 bg-teal-50 border-teal-200/80' };
     case 'memory':
@@ -223,7 +256,11 @@ export const AgentDelegationPanel: React.FC<AgentDelegationPanelProps> = ({
     return graphState.descriptors[key] ?? null;
   }, [selectedNodeId, graphState]);
 
-  const isRunning = record.status === 'queued' || record.status === 'running';
+  const isRunning =
+    record.status === 'queued' ||
+    record.status === 'running' ||
+    record.status === 'researching';
+  const isAwaitingApproval = record.status === 'awaiting_approval';
 
   return (
     <aside
@@ -252,7 +289,12 @@ export const AgentDelegationPanel: React.FC<AgentDelegationPanelProps> = ({
               Rev {record.review_iteration}
             </span>
           )}
-          {isRunning ? (
+          {isAwaitingApproval ? (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200/90">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+              Awaiting Approval
+            </span>
+          ) : isRunning ? (
             <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-[#1A73E8] border border-blue-200/80 tabular-nums">
               <span className="w-1.5 h-1.5 rounded-full bg-[#1A73E8] animate-pulse" />
               {graphState.activeCount > 0 ? `${graphState.activeCount} active` : 'Live'}
@@ -261,6 +303,10 @@ export const AgentDelegationPanel: React.FC<AgentDelegationPanelProps> = ({
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80">
               <CheckCircle2 className="w-3 h-3" />
               Done
+            </span>
+          ) : record.status === 'cancelled' ? (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">
+              Cancelled
             </span>
           ) : (
             <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
@@ -315,11 +361,13 @@ export const AgentDelegationPanel: React.FC<AgentDelegationPanelProps> = ({
                     'w-2 h-2 rounded-full shrink-0',
                     inspectedNode.status === 'running'
                       ? 'bg-[#2563EB] animate-pulse'
-                      : inspectedNode.status === 'completed'
-                        ? 'bg-emerald-500'
-                        : inspectedNode.status === 'failed'
-                          ? 'bg-rose-500'
-                          : 'bg-slate-300',
+                      : inspectedNode.status === 'awaiting'
+                        ? 'bg-amber-500 animate-pulse'
+                        : inspectedNode.status === 'completed'
+                          ? 'bg-emerald-500'
+                          : inspectedNode.status === 'failed'
+                            ? 'bg-rose-500'
+                            : 'bg-slate-300',
                   )}
                 />
                 <h3 className="text-[12.5px] font-bold text-slate-900 leading-snug">
@@ -335,14 +383,16 @@ export const AgentDelegationPanel: React.FC<AgentDelegationPanelProps> = ({
                   'px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold uppercase',
                   inspectedNode.status === 'running'
                     ? 'bg-blue-100 text-[#1D4ED8]'
-                    : inspectedNode.status === 'completed'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : inspectedNode.status === 'failed'
-                        ? 'bg-rose-100 text-rose-800'
-                        : 'bg-slate-200/80 text-slate-600',
+                    : inspectedNode.status === 'awaiting'
+                      ? 'bg-amber-100 text-amber-900'
+                      : inspectedNode.status === 'completed'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : inspectedNode.status === 'failed'
+                          ? 'bg-rose-100 text-rose-800'
+                          : 'bg-slate-200/80 text-slate-600',
                 )}
               >
-                {inspectedNode.status}
+                {inspectedNode.status === 'awaiting' ? 'AWAITING HUMAN' : inspectedNode.status}
               </span>
               {selectedNodeId && (
                 <button

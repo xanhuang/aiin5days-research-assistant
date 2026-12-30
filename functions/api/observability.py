@@ -10,10 +10,12 @@ from urllib.parse import urlsplit
 
 try:
     from .config import ApiConfig
+    from .pii_redactor import PiiRedactor
     from .storage import ResearchStore
     from .telemetry import StructuredLogger, get_local_logs, utc_now_iso
 except ImportError:
     from config import ApiConfig  # type: ignore[no-redef]
+    from pii_redactor import PiiRedactor  # type: ignore[no-redef]
     from storage import ResearchStore  # type: ignore[no-redef]
     from telemetry import StructuredLogger, get_local_logs, utc_now_iso  # type: ignore[no-redef]
 
@@ -192,10 +194,21 @@ def _normalize_adk_span(raw: dict[str, Any], default_service: str = "agent-runti
 class ObservabilityService:
     """Queries live Cloud Trace, Cloud Logging, Cloud Monitoring, and Firestore telemetry."""
 
-    def __init__(self, config: ApiConfig, store: ResearchStore, logger: StructuredLogger) -> None:
+    def __init__(
+        self,
+        config: ApiConfig,
+        store: ResearchStore,
+        logger: StructuredLogger,
+        *,
+        redactor: PiiRedactor | None = None,
+    ) -> None:
         self.config = config
         self.store = store
         self.logger = logger
+        self.redactor = redactor or PiiRedactor(
+            project_id=config.project_id,
+            enable_cloud_dlp=config.enable_cloud_dlp,
+        )
 
     # ------------------------------------------------------------------
     # Distributed Traces (Cloud Trace API + Firestore ADK Telemetry)
@@ -330,9 +343,15 @@ class ObservabilityService:
             if not tid:
                 continue
             spans = tel.get("spans") or []
-            status = "error" if rep.get("status") == "failed" else (
-                "running" if rep.get("status") in {"queued", "running"} else "ok"
-            )
+            rep_status = str(rep.get("status") or "")
+            if rep_status == "failed":
+                status = "error"
+            elif rep_status == "cancelled":
+                status = "cancelled"
+            elif rep_status in {"queued", "running", "researching", "awaiting_approval"}:
+                status = "running"
+            else:
+                status = "ok"
             title_val = rep.get("title") or rep.get("topic") or rep.get("report_id")
             merged[tid] = {
                 "trace_id": tid,
@@ -556,10 +575,21 @@ class ObservabilityService:
             logs.sort(key=lambda e: str(e.get("timestamp") or ""), reverse=True)
             logs = logs[:limit]
 
+        # Scrub all log messages & JSON payloads in a single batched Cloud DLP Table RPC
+        scrubbed_raw, total_redacted, _, engine_used = self.redactor.redact_structure(logs)
+        scrubbed_logs = scrubbed_raw if isinstance(scrubbed_raw, list) else logs
+
         logs_console = f"https://console.cloud.google.com/logs/query?project={self.config.project_id}"
         return {
-            "logs": logs,
-            "count": len(logs),
+            "logs": scrubbed_logs,
+            "count": len(scrubbed_logs),
+            "pii_redacted": True,
+            "dlp_engine": engine_used,
+            "pii_redaction": {
+                "enabled": True,
+                "engine": engine_used,
+                "total_redacted": total_redacted,
+            },
             "console_url": logs_console,
             "console_base_url": logs_console,
         }
@@ -649,7 +679,11 @@ class ObservabilityService:
         total_reports = len(window_reports)
         completed_reports = sum(1 for r in window_reports if r.get("status") == "completed")
         failed_reports = sum(1 for r in window_reports if r.get("status") == "failed")
-        running_reports = sum(1 for r in window_reports if r.get("status") in {"queued", "running"})
+        running_reports = sum(
+            1
+            for r in window_reports
+            if r.get("status") in {"queued", "running", "researching", "awaiting_approval"}
+        )
 
         terminal = completed_reports + failed_reports
         success_rate_pct = round((completed_reports / terminal) * 100.0, 1) if terminal > 0 else 100.0

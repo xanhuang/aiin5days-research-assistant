@@ -12,7 +12,7 @@ CHART_PALETTE = ["#2563EB", "#0D9488", "#7C3AED", "#D97706", "#E11D48", "#0284C7
 
 
 class ResearchRunRequest(BaseModel):
-    """Input payload for starting a new research run or amending an existing report."""
+    """Input payload for starting a new research run, amending, or resuming HITL approval."""
 
     report_id: str = ""
     user_id: str = "default-researcher"
@@ -20,10 +20,31 @@ class ResearchRunRequest(BaseModel):
     topic: str
     depth: Literal["standard", "comprehensive"] = "standard"
     focus_areas: list[str] = Field(default_factory=list)
-    mode: Literal["new", "amend"] = "new"
+    mode: Literal["new", "amend", "resume"] = "new"
     amendment_instruction: str | None = None
     prior_report: dict[str, Any] | None = None
     target_version: int = Field(default=1, ge=1)
+    require_plan_approval: bool = True
+    interrupt_id: str | None = None
+    resume_payload: dict[str, Any] | None = None
+
+
+class PendingPlan(BaseModel):
+    """Proposed research plan paused at the HITL confirmation gate."""
+
+    title_idea: str
+    research_angle: str
+    category: str = "Deep Research"
+    subtopics: list[SubTopicPlan] = Field(default_factory=list)
+
+
+class ApprovalDecision(BaseModel):
+    """User's HITL confirmation decision on a proposed research plan."""
+
+    approved: bool
+    notes: str = ""
+    edited: bool = False
+    decided_at: str = ""
 
 
 class SubTopicPlan(BaseModel):
@@ -330,6 +351,8 @@ class RunTelemetry(BaseModel):
     search_queries_count: int = Field(default=0, ge=0)
     review_iterations: int = Field(default=0, ge=0)
     estimated_cost_usd: float = Field(default=0.0, ge=0.0)
+    pii_redactions_count: int = Field(default=0, ge=0)
+    dlp_engine: str = "regex_fallback"
     spans: list[SpanRecord] = Field(default_factory=list)
 
 
@@ -375,6 +398,7 @@ class AgentDelegationEvent(BaseModel):
         "review",
         "refine",
         "publish",
+        "approval",
     ]
     label: str
     detail: str

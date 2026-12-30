@@ -445,6 +445,7 @@ async def test_workflow_happy_path_parallel_memory_pdf_and_observability(tmp_pat
         session_id="s1",
         topic="Fundamental analysis of Alphabet Inc.",
         depth="standard",
+        require_plan_approval=False,
     )
 
     final_output: dict[str, Any] | None = None
@@ -519,6 +520,7 @@ async def test_workflow_review_revision_loop_enforces_hard_cap(tmp_path: Path) -
         session_id="s2",
         topic="Alphabet Inc.",
         depth="comprehensive",
+        require_plan_approval=False,
     )
     final_output: dict[str, Any] | None = None
     async for ev in runner.run_async(
@@ -568,6 +570,7 @@ async def test_workflow_standard_depth_caps_at_one_loop_and_emits_info_logs(
         session_id="s-std",
         topic="Alphabet Inc.",
         depth="standard",
+        require_plan_approval=False,
     )
     final_output: dict[str, Any] | None = None
     async for ev in runner.run_async(
@@ -634,6 +637,7 @@ async def test_workflow_wall_clock_guard_skips_revision_when_budget_exceeded(tmp
         session_id="s-wc",
         topic="Alphabet Inc.",
         depth="comprehensive",
+        require_plan_approval=False,
     )
     final_output: dict[str, Any] | None = None
     async for ev in runner.run_async(

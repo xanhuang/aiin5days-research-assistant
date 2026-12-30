@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AlertCircle, CheckCircle2, X } from 'lucide-react';
 import { apiClient } from '@/api/client';
 import type {
+  ApprovePlanRequest,
   HealthResponse,
   MemoryResponse,
   ReportVersionDoc,
@@ -68,6 +69,7 @@ export const App: React.FC = () => {
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [amending, setAmending] = useState<boolean>(false);
+  const [approvingPlan, setApprovingPlan] = useState<boolean>(false);
 
   // Drawers
   const [memoryDrawerOpen, setMemoryDrawerOpen] = useState<boolean>(false);
@@ -182,11 +184,17 @@ export const App: React.FC = () => {
     [loadReportRecord],
   );
 
-  // Poll every 1.5s while the active report is queued or running
+  // Poll every 1.5s while the active report is queued, running, or researching
   const activeStatus = activeRecord?.status;
   useEffect(() => {
     if (!activeReportId) return;
-    if (activeStatus !== 'queued' && activeStatus !== 'running') return;
+    if (
+      activeStatus !== 'queued' &&
+      activeStatus !== 'running' &&
+      activeStatus !== 'researching'
+    ) {
+      return;
+    }
 
     const timer = window.setInterval(async () => {
       try {
@@ -202,7 +210,10 @@ export const App: React.FC = () => {
           void refreshHistory(true);
           void refreshMemories();
           showToast('Research report published successfully.');
-        } else if (updated.status === 'failed') {
+        } else if (updated.status === 'awaiting_approval') {
+          void refreshHistory(true);
+          showToast('Research plan ready — review and approve to launch sub-agents.');
+        } else if (updated.status === 'failed' || updated.status === 'cancelled') {
           void refreshHistory(true);
         } else {
           // Update progress percentage in sidebar list subtly
@@ -230,7 +241,12 @@ export const App: React.FC = () => {
 
   // Start a new research job
   const handleSubmitResearch = useCallback(
-    async (topic: string, depth: ResearchDepth, focusAreas: string[]) => {
+    async (
+      topic: string,
+      depth: ResearchDepth,
+      focusAreas: string[],
+      requirePlanApproval = true,
+    ) => {
       setSubmitting(true);
       setSubmitError(null);
       try {
@@ -239,6 +255,7 @@ export const App: React.FC = () => {
           user_id: activeProfileId,
           depth,
           focus_areas: focusAreas.length > 0 ? focusAreas : undefined,
+          require_plan_approval: requirePlanApproval,
         });
         setActiveTab('research');
         setActiveReportId(res.report_id);
@@ -255,6 +272,36 @@ export const App: React.FC = () => {
       }
     },
     [activeProfileId, refreshHistory, showToast],
+  );
+
+  // Approve or cancel a paused HITL research plan
+  const handleApprovePlan = useCallback(
+    async (payload: ApprovePlanRequest) => {
+      if (!activeRecord) return;
+      setApprovingPlan(true);
+      try {
+        await apiClient.approvePlan(activeRecord.report_id, {
+          ...payload,
+          user_id: activeProfileId,
+        });
+        const updated = await apiClient.getReport(activeRecord.report_id);
+        setActiveRecord(updated);
+        void refreshHistory(true);
+        showToast(
+          payload.approved
+            ? 'Plan approved — launching parallel sub-agents.'
+            : 'Research plan cancelled.',
+        );
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to submit plan decision',
+          'error',
+        );
+      } finally {
+        setApprovingPlan(false);
+      }
+    },
+    [activeRecord, activeProfileId, refreshHistory, showToast],
   );
 
   // Amend current report (creates v2+ seamlessly)
@@ -446,7 +493,11 @@ export const App: React.FC = () => {
 
         <main className="flex-1 min-w-0">
           {activeTab === 'observability' ? (
-            <ObservabilityView projectId={health?.project_id} />
+            <ObservabilityView
+              projectId={health?.project_id}
+              dlpEnabled={health?.dlp_enabled}
+              dlpEngine={health?.pii_redaction_engine}
+            />
           ) : !activeRecord ? (
             <SearchHome
               onSubmitResearch={handleSubmitResearch}
@@ -479,11 +530,14 @@ export const App: React.FC = () => {
             <LiveProgressView
               record={activeRecord}
               sidebarOpen={sidebarOpen}
+              approvingPlan={approvingPlan}
+              onApprovePlan={handleApprovePlan}
               onRetry={(rec) =>
                 void handleSubmitResearch(
                   rec.topic,
                   rec.depth || 'comprehensive',
                   rec.focus_areas || [],
+                  rec.require_plan_approval ?? true,
                 )
               }
               onBackToHome={handleNewResearch}
@@ -500,6 +554,7 @@ export const App: React.FC = () => {
         loading={loadingMemory}
         onRefresh={() => void refreshMemories()}
         profileLabel={activeProfile.label}
+        dlpEnabled={health?.dlp_enabled}
       />
 
       <CitationDrawer

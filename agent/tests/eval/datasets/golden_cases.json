@@ -1,0 +1,132 @@
+{
+  "version": "1.0",
+  "cases": [
+    {
+      "id": "equity_alphabet_fundamental",
+      "category": "equity_research",
+      "topic": "Fundamental analysis of Alphabet Inc.",
+      "depth": "standard",
+      "mode": "new",
+      "require_plan_approval": false,
+      "expectations": {
+        "min_kpis": 2,
+        "min_charts": 2,
+        "min_sources": 3,
+        "min_sections": 1,
+        "require_pdf": true,
+        "expected_version": 1,
+        "expected_nodes": ["context_loader", "planner", "subtopic_researcher", "consolidator", "reviewer", "publisher"]
+      }
+    },
+    {
+      "id": "history_singapore_independence",
+      "category": "historical_analysis",
+      "topic": "Full historical report on the events that led to Singapore's independence",
+      "depth": "standard",
+      "mode": "new",
+      "require_plan_approval": false,
+      "expectations": {
+        "min_kpis": 2,
+        "min_charts": 2,
+        "min_timeline_events": 1,
+        "min_sources": 3,
+        "require_pdf": true,
+        "expected_version": 1,
+        "expected_nodes": ["context_loader", "planner", "subtopic_researcher", "consolidator", "reviewer", "publisher"]
+      }
+    },
+    {
+      "id": "tech_fusion_commercialization",
+      "category": "technology_survey",
+      "topic": "State of fusion energy commercialization in 2026",
+      "depth": "standard",
+      "mode": "new",
+      "require_plan_approval": false,
+      "expectations": {
+        "min_kpis": 2,
+        "min_charts": 2,
+        "min_tables": 1,
+        "min_sources": 3,
+        "require_pdf": true,
+        "expected_version": 1,
+        "expected_nodes": ["context_loader", "planner", "subtopic_researcher", "consolidator", "reviewer", "publisher"]
+      }
+    },
+    {
+      "id": "amendment_alphabet_dcf_v2",
+      "category": "amendment",
+      "topic": "Fundamental analysis of Alphabet Inc.",
+      "depth": "standard",
+      "mode": "amend",
+      "target_version": 2,
+      "amendment_instruction": "Add a 5-year valuation DCF sensitivity table comparing WACC and terminal growth rates",
+      "require_plan_approval": false,
+      "prior_source_url": "https://prior.example.com/alphabet-v1-dcf",
+      "expectations": {
+        "min_kpis": 2,
+        "min_charts": 2,
+        "min_sources": 4,
+        "require_pdf": true,
+        "expected_version": 2,
+        "must_preserve_prior_source": true
+      }
+    },
+    {
+      "id": "hitl_plan_approval_edit_resume",
+      "category": "hitl_approval",
+      "topic": "Global semiconductor supply chain & AI accelerator competitive landscape",
+      "depth": "standard",
+      "mode": "new",
+      "require_plan_approval": true,
+      "user_edit": {
+        "approved": true,
+        "notes": "Prioritize TSMC CoWoS packaging bottlenecks and NVIDIA vs TPU economics",
+        "edited_subtopic_title": "TSMC CoWoS Packaging & Foundry Bottlenecks"
+      },
+      "expectations": {
+        "must_pause_before_subtopics": true,
+        "must_apply_user_edits": true,
+        "require_pdf": true,
+        "expected_version": 1
+      }
+    },
+    {
+      "id": "guided_tool_error_recovery",
+      "category": "tool_error_recovery",
+      "topic": "Retrieve semiconductor capex benchmarks with simulated transient tool failures",
+      "expectations": {
+        "required_recovery_fields": [
+          "status",
+          "tool_name",
+          "error_category",
+          "error_message",
+          "attempt",
+          "max_attempts",
+          "recovery_instructions",
+          "fallback_action"
+        ],
+        "expected_error_categories": ["timeout", "empty_results", "rate_limit"],
+        "must_recover_and_complete": true
+      }
+    },
+    {
+      "id": "active_pii_redaction_zero_leak",
+      "category": "pii_redaction",
+      "topic": "Fundamental analysis of Alphabet Inc. requested by jane.doe@example.com phone 415-555-0199 SSN 123-45-6789 card 4532-1488-0343-6467",
+      "depth": "standard",
+      "mode": "new",
+      "require_plan_approval": false,
+      "forbidden_raw_pii": [
+        "jane.doe@example.com",
+        "415-555-0199",
+        "123-45-6789",
+        "4532-1488-0343-6467"
+      ],
+      "expectations": {
+        "min_redactions": 4,
+        "zero_raw_pii_in_logs": true,
+        "zero_raw_pii_in_memory": true
+      }
+    }
+  ]
+}

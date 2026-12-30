@@ -67,6 +67,7 @@ def test_research_run_non_streaming_json(tmp_path: Path) -> None:
             "user_id": "default-researcher",
             "topic": "Fundamental analysis of Alphabet Inc.",
             "depth": "standard",
+            "require_plan_approval": False,
         },
         headers={"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"},
     )
@@ -89,6 +90,7 @@ def test_research_run_ndjson_streaming(tmp_path: Path) -> None:
             "user_id": "default-researcher",
             "topic": "Fundamental analysis of Alphabet Inc.",
             "depth": "standard",
+            "require_plan_approval": False,
         },
     )
     assert resp.status_code == 200
@@ -183,6 +185,7 @@ def test_session_creation_falls_back_to_server_generated_id(tmp_path: Path, monk
             "user_id": "default-researcher",
             "session_id": "sess_client_123",
             "topic": "Alphabet Inc.",
+            "require_plan_approval": False,
         },
     )
     assert resp.status_code == 200

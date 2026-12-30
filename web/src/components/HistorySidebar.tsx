@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   Clock,
   Download,
   FileText,
@@ -8,6 +9,7 @@ import {
   Plus,
   Search,
   Trash2,
+  UserCheck,
   X,
 } from 'lucide-react';
 import type { ResearchReportSummary } from '@/types/research';
@@ -175,13 +177,22 @@ export const HistorySidebar: React.FC<HistorySidebarProps> = ({
                   <div className="flex items-start gap-2.5">
                     {/* Status Indicator */}
                     <div className="mt-1 shrink-0">
-                      {item.status === 'running' || item.status === 'queued' ? (
+                      {item.status === 'running' ||
+                      item.status === 'queued' ||
+                      item.status === 'researching' ? (
                         <Loader2 className="w-3.5 h-3.5 text-[#1A73E8] animate-spin" />
+                      ) : item.status === 'awaiting_approval' ? (
+                        <UserCheck
+                          className="w-3.5 h-3.5 text-indigo-600"
+                          aria-label="Awaiting plan approval"
+                        />
                       ) : item.status === 'completed' ? (
                         <span
                           className="block w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-emerald-100 mt-0.5"
                           title="Completed"
                         />
+                      ) : item.status === 'cancelled' ? (
+                        <Ban className="w-3.5 h-3.5 text-slate-400" aria-label="Cancelled" />
                       ) : (
                         <AlertTriangle
                           className="w-3.5 h-3.5 text-amber-500"
@@ -212,9 +223,23 @@ export const HistorySidebar: React.FC<HistorySidebarProps> = ({
                           </span>
                         )}
 
-                        {(item.status === 'running' || item.status === 'queued') && (
+                        {(item.status === 'running' ||
+                          item.status === 'queued' ||
+                          item.status === 'researching') && (
                           <span className="px-1.5 py-0.2 rounded-md bg-blue-50 text-[#1A73E8] font-mono font-medium text-[10.5px] tabular-nums">
                             {item.progress_pct}%
+                          </span>
+                        )}
+
+                        {item.status === 'awaiting_approval' && (
+                          <span className="px-1.5 py-0.2 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-200/70 font-semibold text-[10px]">
+                            Approve Plan
+                          </span>
+                        )}
+
+                        {item.status === 'cancelled' && (
+                          <span className="px-1.5 py-0.2 rounded-md bg-slate-100 text-slate-500 font-medium text-[10.5px]">
+                            Cancelled
                           </span>
                         )}
 

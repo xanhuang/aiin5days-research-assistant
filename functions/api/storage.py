@@ -16,10 +16,12 @@ import httpx
 try:
     from .config import ApiConfig
     from .demo_data import build_minimal_pdf, build_seed_data
+    from .pii_redactor import PiiRedactor
     from .telemetry import StructuredLogger, utc_now_iso
 except ImportError:
     from config import ApiConfig  # type: ignore[no-redef]
     from demo_data import build_minimal_pdf, build_seed_data  # type: ignore[no-redef]
+    from pii_redactor import PiiRedactor  # type: ignore[no-redef]
     from telemetry import StructuredLogger, utc_now_iso  # type: ignore[no-redef]
 
 
@@ -115,6 +117,7 @@ class LocalResearchStore:
         *,
         seed: bool = True,
         task_dispatcher: Callable[[dict[str, Any], str], None] | None = None,
+        redactor: PiiRedactor | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._reports: dict[str, dict[str, Any]] = {}
@@ -123,6 +126,7 @@ class LocalResearchStore:
         self._memories: dict[str, list[dict[str, Any]]] = {}
         self._seeded_logs: list[dict[str, Any]] = []
         self._task_dispatcher = task_dispatcher
+        self._redactor = redactor or PiiRedactor(enable_cloud_dlp=False)
         self.dispatched_tasks: list[tuple[dict[str, Any], str]] = []
 
         if seed:
@@ -252,12 +256,16 @@ class LocalResearchStore:
     def get_memories(self, user_id: str) -> tuple[str, list[dict[str, Any]]]:
         with self._lock:
             items = copy.deepcopy(self._memories.get(user_id, []))
-        return ("local_store", items)
+        facts = [str(item.get("fact") or "") for item in items]
+        scrubbed_facts, _, _, _ = self._redactor.redact_texts_batch(facts)
+        scrubbed = [{**item, "fact": fact} for item, fact in zip(items, scrubbed_facts, strict=False)]
+        return ("local_store", scrubbed)
 
     def add_memory(self, user_id: str, fact: str, topic: str = "Research History") -> dict[str, Any]:
+        fact_res = self._redactor.redact_text(fact)
         entry = {
             "id": f"mem_{uuid.uuid4().hex[:8]}",
-            "fact": fact,
+            "fact": fact_res.text,
             "topic": topic,
             "updated_at": utc_now_iso(),
         }
@@ -276,9 +284,19 @@ class GcpResearchStore:
     COLLECTION = "research_reports"
     MEMORIES_COLLECTION = "user_memories"
 
-    def __init__(self, config: ApiConfig, logger: StructuredLogger) -> None:
+    def __init__(
+        self,
+        config: ApiConfig,
+        logger: StructuredLogger,
+        *,
+        redactor: PiiRedactor | None = None,
+    ) -> None:
         self.config = config
         self.logger = logger
+        self._redactor = redactor or PiiRedactor(
+            project_id=config.project_id,
+            enable_cloud_dlp=config.enable_cloud_dlp,
+        )
         self._firestore_client: Any = None
         self._storage_client: Any = None
         self._tasks_client: Any = None
@@ -668,6 +686,13 @@ class GcpResearchStore:
         results.sort(key=lambda m: m.get("updated_at", ""), reverse=True)
         return results
 
+    def _scrub_memory_list(self, memories: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not memories:
+            return []
+        facts = [str(item.get("fact") or "") for item in memories]
+        scrubbed_facts, _, _, _ = self._redactor.redact_texts_batch(facts)
+        return [{**item, "fact": fact} for item, fact in zip(memories, scrubbed_facts, strict=False)]
+
     def get_memories(self, user_id: str) -> tuple[str, list[dict[str, Any]]]:
         vertex_memories: list[dict[str, Any]] | None = None
         if self.config.agent_runtime_resource_name:
@@ -689,15 +714,16 @@ class GcpResearchStore:
             for fm in fs_memories:
                 if fm["fact"].strip().lower() not in seen_facts:
                     combined.append(fm)
-            return ("vertex_memory_bank", combined)
+            return ("vertex_memory_bank", self._scrub_memory_list(combined))
 
-        return ("local_store", fs_memories)
+        return ("local_store", self._scrub_memory_list(fs_memories))
 
     def add_memory(self, user_id: str, fact: str, topic: str = "Research History") -> dict[str, Any]:
         mem_id = f"mem_{uuid.uuid4().hex[:8]}"
+        fact_res = self._redactor.redact_text(fact)
         entry = {
             "id": mem_id,
-            "fact": fact,
+            "fact": fact_res.text,
             "topic": topic,
             "updated_at": utc_now_iso(),
         }

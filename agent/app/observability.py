@@ -29,6 +29,7 @@ from google.genai import types
 from opentelemetry import trace as otel_trace
 
 from .config import AgentSettings
+from .pii_redactor import PiiRedactor, redact_structure, redact_text
 from .schemas import RunTelemetry, SpanRecord
 
 class _StdoutStreamHandler(logging.StreamHandler):
@@ -99,12 +100,19 @@ def emit_structured_log(
     project_id: str | None = None,
     report_id: str | None = None,
     extra: dict[str, Any] | None = None,
-) -> None:
-    """Emit a single-line JSON structured log recognized natively by Google Cloud Logging."""
+    redactor: PiiRedactor | None = None,
+) -> int:
+    """Emit a PII-redacted single-line JSON structured log recognized by Cloud Logging.
+
+    Returns the number of PII findings scrubbed from this log entry.
+    """
+    msg_res = redact_text(message, redactor=redactor)
+    redacted_count = msg_res.redacted_count
+
     payload: dict[str, Any] = {
         "severity": severity.upper(),
         "service": "research-agent",
-        "message": message,
+        "message": msg_res.text,
     }
     if report_id:
         payload["report_id"] = report_id
@@ -115,10 +123,16 @@ def emit_structured_log(
                 f"projects/{project_id}/traces/{trace_id}"
             )
     if extra:
-        payload.update(extra)
+        cleaned_extra, extra_res = redact_structure(extra, redactor=redactor)
+        redacted_count += extra_res.redacted_count
+        payload.update(cleaned_extra)
+    if redacted_count > 0:
+        payload["pii_redacted"] = True
+        payload["pii_redactions_count"] = redacted_count
 
     level = getattr(logging, severity.upper(), logging.INFO)
     logger.log(level, json.dumps(payload, default=str))
+    return redacted_count
 
 
 @dataclass
@@ -149,6 +163,8 @@ class _RunTracker:
     llm_calls: int = 0
     search_queries_count: int = 0
     review_iterations: int = 0
+    pii_redactions_count: int = 0
+    dlp_engine: str = "regex_fallback"
 
     def offset_ms(self, ts_ns: int) -> int:
         return max(0, (ts_ns - self.start_ns) // 1_000_000)
@@ -175,6 +191,8 @@ class _RunTracker:
             search_queries_count=self.search_queries_count,
             review_iterations=self.review_iterations,
             estimated_cost_usd=estimated_cost,
+            pii_redactions_count=self.pii_redactions_count,
+            dlp_engine=self.dlp_engine,
             spans=ordered_spans,
         )
 
@@ -182,9 +200,17 @@ class _RunTracker:
 class ObservabilityPlugin(BasePlugin):
     """ADK v2 BasePlugin capturing trace waterfall spans, token usage, and structured logs."""
 
-    def __init__(self, settings: AgentSettings | None = None) -> None:
+    def __init__(
+        self,
+        settings: AgentSettings | None = None,
+        redactor: PiiRedactor | None = None,
+    ) -> None:
         super().__init__(name="research_observability_plugin")
         self._settings = settings or AgentSettings.from_env()
+        self._redactor = redactor or PiiRedactor(
+            project_id=self._settings.gcp_project_id,
+            enable_cloud_dlp=self._settings.enable_cloud_dlp,
+        )
         self._trackers: dict[str, _RunTracker] = {}
         self._latest_telemetry: dict[str, RunTelemetry] = {}
 
@@ -206,6 +232,7 @@ class ObservabilityPlugin(BasePlugin):
                 start_ns=time.monotonic_ns(),
                 model=self._settings.gemini_model_id,
                 model_location=self._settings.gemini_model_location,
+                dlp_engine="cloud_dlp" if self._redactor.cloud_dlp_enabled else "regex_fallback",
             )
             self._trackers[invocation_id] = tracker
         elif state_dict:
@@ -215,6 +242,12 @@ class ObservabilityPlugin(BasePlugin):
                 tracker.review_iterations = max(
                     tracker.review_iterations, int(state_dict["review_iteration"])
                 )
+            if state_dict.get("pii_redactions_count") is not None:
+                tracker.pii_redactions_count = max(
+                    tracker.pii_redactions_count, int(state_dict["pii_redactions_count"])
+                )
+            if state_dict.get("dlp_engine"):
+                tracker.dlp_engine = str(state_dict["dlp_engine"])
         return tracker
 
     def get_telemetry(
@@ -250,6 +283,11 @@ class ObservabilityPlugin(BasePlugin):
         tracker = self._get_or_create_tracker(invocation_id, state=state)
         now_ns = time.monotonic_ns()
         start_offset = max(0, tracker.offset_ms(now_ns) - max(0, duration_ms))
+        cleaned_attrs, attr_res = redact_structure(attributes or {}, redactor=self._redactor)
+        cleaned_err = redact_text(error, redactor=self._redactor) if error else None
+        tracker.pii_redactions_count += attr_res.redacted_count + (
+            cleaned_err.redacted_count if cleaned_err else 0
+        )
         span = SpanRecord(
             span_id=uuid.uuid4().hex[:16],
             parent_span_id=None,
@@ -258,8 +296,8 @@ class ObservabilityPlugin(BasePlugin):
             start_offset_ms=start_offset,
             duration_ms=max(0, duration_ms),
             status="error" if status == "error" else "ok",
-            attributes=attributes or {},
-            error=error,
+            attributes=cleaned_attrs,
+            error=cleaned_err.text if cleaned_err else None,
         )
         tracker.spans.append(span)
 
@@ -288,7 +326,7 @@ class ObservabilityPlugin(BasePlugin):
         state = invocation_context.session.state if invocation_context.session else {}
         tracker = self._get_or_create_tracker(invocation_context.invocation_id, state=state)
         self._sync_state_snapshot(tracker, state)
-        emit_structured_log(
+        tracker.pii_redactions_count += emit_structured_log(
             "Research workflow invocation started",
             trace_id=tracker.trace_id,
             project_id=self._settings.gcp_project_id,
@@ -298,6 +336,7 @@ class ObservabilityPlugin(BasePlugin):
                 "session_id": invocation_context.session.id if invocation_context.session else "",
                 "user_id": invocation_context.user_id,
             },
+            redactor=self._redactor,
         )
         return None
 
@@ -309,7 +348,7 @@ class ObservabilityPlugin(BasePlugin):
         state = invocation_context.session.state if invocation_context.session else {}
         tracker = self._get_or_create_tracker(invocation_context.invocation_id, state=state)
         telemetry = self._sync_state_snapshot(tracker, state)
-        emit_structured_log(
+        tracker.pii_redactions_count += emit_structured_log(
             "Research workflow invocation completed",
             trace_id=telemetry.trace_id,
             project_id=self._settings.gcp_project_id,
@@ -324,6 +363,7 @@ class ObservabilityPlugin(BasePlugin):
                 "search_queries_count": telemetry.search_queries_count,
                 "spans_count": len(telemetry.spans),
             },
+            redactor=self._redactor,
         )
         self._trackers.pop(invocation_context.invocation_id, None)
 
@@ -336,13 +376,14 @@ class ObservabilityPlugin(BasePlugin):
         state = invocation_context.session.state if invocation_context.session else {}
         tracker = self._get_or_create_tracker(invocation_context.invocation_id, state=state)
         telemetry = self._sync_state_snapshot(tracker, state)
-        emit_structured_log(
+        tracker.pii_redactions_count += emit_structured_log(
             f"Research workflow invocation failed: {error}",
             severity="ERROR",
             trace_id=telemetry.trace_id,
             project_id=self._settings.gcp_project_id,
             report_id=tracker.report_id,
             extra={"invocation_id": invocation_context.invocation_id, "error_type": type(error).__name__},
+            redactor=self._redactor,
         )
         self._trackers.pop(invocation_context.invocation_id, None)
 
@@ -397,12 +438,13 @@ class ObservabilityPlugin(BasePlugin):
                     attributes=active.attributes,
                 )
             )
-            emit_structured_log(
+            tracker.pii_redactions_count += emit_structured_log(
                 f"Agent finished: {agent.name}",
                 trace_id=tracker.trace_id,
                 project_id=self._settings.gcp_project_id,
                 report_id=tracker.report_id,
                 extra={"agent": agent.name, "branch": branch, "duration_ms": duration_ms},
+                redactor=self._redactor,
             )
         self._sync_state_snapshot(tracker, callback_context.state)
         return None
@@ -421,6 +463,8 @@ class ObservabilityPlugin(BasePlugin):
         stack = tracker.agent_stacks.get(branch) or []
         active = stack.pop() if stack else None
         now_ns = time.monotonic_ns()
+        err_res = redact_text(str(error), redactor=self._redactor)
+        tracker.pii_redactions_count += err_res.redacted_count
         if active is not None:
             duration_ms = max(0, (now_ns - active.start_ns) // 1_000_000)
             tracker.spans.append(
@@ -433,16 +477,17 @@ class ObservabilityPlugin(BasePlugin):
                     duration_ms=duration_ms,
                     status="error",
                     attributes=active.attributes,
-                    error=str(error),
+                    error=err_res.text,
                 )
             )
-        emit_structured_log(
-            f"Agent error in {agent.name}: {error}",
+        tracker.pii_redactions_count += emit_structured_log(
+            f"Agent error in {agent.name}: {err_res.text}",
             severity="ERROR",
             trace_id=tracker.trace_id,
             project_id=self._settings.gcp_project_id,
             report_id=tracker.report_id,
             extra={"agent": agent.name, "branch": branch},
+            redactor=self._redactor,
         )
         self._sync_state_snapshot(tracker, callback_context.state)
 
@@ -515,7 +560,9 @@ class ObservabilityPlugin(BasePlugin):
             duration_ms = max(0, (now_ns - active.start_ns) // 1_000_000)
             attrs = dict(active.attributes)
             if search_queries:
-                attrs["search_queries"] = search_queries
+                cleaned_q, q_res = redact_structure(search_queries, redactor=self._redactor)
+                tracker.pii_redactions_count += q_res.redacted_count
+                attrs["search_queries"] = cleaned_q
                 attrs["search_queries_count"] = len(search_queries)
             tracker.spans.append(
                 SpanRecord(
@@ -533,7 +580,7 @@ class ObservabilityPlugin(BasePlugin):
                     attributes=attrs,
                 )
             )
-            emit_structured_log(
+            tracker.pii_redactions_count += emit_structured_log(
                 f"LLM call completed: {callback_context.agent_name}",
                 trace_id=tracker.trace_id,
                 project_id=self._settings.gcp_project_id,
@@ -546,6 +593,7 @@ class ObservabilityPlugin(BasePlugin):
                     "output_tokens": output_tokens,
                     "search_queries_count": len(search_queries),
                 },
+                redactor=self._redactor,
             )
         self._sync_state_snapshot(tracker, callback_context.state)
         return None
@@ -564,6 +612,8 @@ class ObservabilityPlugin(BasePlugin):
         stack = tracker.llm_stacks.get(branch) or []
         active = stack.pop() if stack else None
         now_ns = time.monotonic_ns()
+        err_res = redact_text(str(error), redactor=self._redactor)
+        tracker.pii_redactions_count += err_res.redacted_count
         if active is not None:
             duration_ms = max(0, (now_ns - active.start_ns) // 1_000_000)
             tracker.spans.append(
@@ -577,16 +627,17 @@ class ObservabilityPlugin(BasePlugin):
                     status="error",
                     model=active.model or llm_request.model,
                     attributes=active.attributes,
-                    error=str(error),
+                    error=err_res.text,
                 )
             )
-        emit_structured_log(
-            f"LLM error in {callback_context.agent_name}: {error}",
+        tracker.pii_redactions_count += emit_structured_log(
+            f"LLM error in {callback_context.agent_name}: {err_res.text}",
             severity="ERROR",
             trace_id=tracker.trace_id,
             project_id=self._settings.gcp_project_id,
             report_id=tracker.report_id,
             extra={"agent": callback_context.agent_name, "model": llm_request.model},
+            redactor=self._redactor,
         )
         self._sync_state_snapshot(tracker, callback_context.state)
         return None
@@ -662,6 +713,8 @@ class ObservabilityPlugin(BasePlugin):
         stack = tracker.tool_stacks.get(branch) or []
         active = stack.pop() if stack else None
         now_ns = time.monotonic_ns()
+        err_res = redact_text(str(error), redactor=self._redactor)
+        tracker.pii_redactions_count += err_res.redacted_count
         if active is not None:
             duration_ms = max(0, (now_ns - active.start_ns) // 1_000_000)
             tracker.spans.append(
@@ -674,7 +727,7 @@ class ObservabilityPlugin(BasePlugin):
                     duration_ms=duration_ms,
                     status="error",
                     attributes=active.attributes,
-                    error=str(error),
+                    error=err_res.text,
                 )
             )
         self._sync_state_snapshot(tracker, tool_context.state)

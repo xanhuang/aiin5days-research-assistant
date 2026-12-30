@@ -7,15 +7,21 @@ import {
   Layers,
   Loader2,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
+  UserCheck,
   X,
 } from 'lucide-react';
 import type { ResearchDepth } from '@/types/research';
 import { cn } from '@/utils/format';
 
 interface SearchHomeProps {
-  onSubmitResearch: (topic: string, depth: ResearchDepth, focusAreas: string[]) => Promise<void>;
+  onSubmitResearch: (
+    topic: string,
+    depth: ResearchDepth,
+    focusAreas: string[],
+    requirePlanApproval: boolean,
+  ) => Promise<void>;
   submitting: boolean;
   error?: string | null;
 }
@@ -50,6 +56,7 @@ export const SearchHome: React.FC<SearchHomeProps> = ({
 }) => {
   const [topic, setTopic] = useState('');
   const [depth, setDepth] = useState<ResearchDepth>('comprehensive');
+  const [requirePlanApproval, setRequirePlanApproval] = useState<boolean>(true);
   const [focused, setFocused] = useState(false);
   const [showFocusInput, setShowFocusInput] = useState(false);
   const [focusDraft, setFocusDraft] = useState('');
@@ -59,7 +66,7 @@ export const SearchHome: React.FC<SearchHomeProps> = ({
     e?.preventDefault();
     const cleaned = topic.trim();
     if (!cleaned || submitting) return;
-    await onSubmitResearch(cleaned, depth, focusAreas);
+    await onSubmitResearch(cleaned, depth, focusAreas, requirePlanApproval);
   };
 
   const handleAddFocusArea = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -75,7 +82,7 @@ export const SearchHome: React.FC<SearchHomeProps> = ({
 
   const handleExampleClick = (exampleTopic: string) => {
     setTopic(exampleTopic);
-    void onSubmitResearch(exampleTopic, depth, focusAreas);
+    void onSubmitResearch(exampleTopic, depth, focusAreas, requirePlanApproval);
   };
 
   return (
@@ -198,6 +205,34 @@ export const SearchHome: React.FC<SearchHomeProps> = ({
                   </button>
                 </div>
 
+                {/* Plan Approval HITL Toggle */}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={requirePlanApproval}
+                  onClick={() => setRequirePlanApproval((v) => !v)}
+                  title="Pause after planning so you can review, edit, or approve sub-agent research tracks before execution"
+                  className={cn(
+                    'inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[12px] font-medium border transition-colors cursor-pointer',
+                    requirePlanApproval
+                      ? 'bg-indigo-50/90 text-indigo-700 border-indigo-200/90 hover:bg-indigo-50'
+                      : 'bg-white text-slate-600 border-slate-200 hover:text-slate-900 hover:bg-slate-50',
+                  )}
+                >
+                  <UserCheck className="w-3.5 h-3.5 shrink-0" />
+                  <span>Review Plan</span>
+                  <span
+                    className={cn(
+                      'inline-flex items-center px-1.5 py-0.2 rounded text-[10px] font-mono font-bold uppercase',
+                      requirePlanApproval
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-200/80 text-slate-500',
+                    )}
+                  >
+                    {requirePlanApproval ? 'On' : 'Off'}
+                  </span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => setShowFocusInput((v) => !v)}
@@ -296,8 +331,13 @@ export const SearchHome: React.FC<SearchHomeProps> = ({
           </span>
           <span className="text-slate-300 hidden sm:inline">•</span>
           <span className="inline-flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-rose-500" />
-            WeasyPrint PDF
+            <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
+            HITL Plan Gate
+          </span>
+          <span className="text-slate-300 hidden sm:inline">•</span>
+          <span className="inline-flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+            Cloud DLP PII Guard
           </span>
         </div>
       </div>

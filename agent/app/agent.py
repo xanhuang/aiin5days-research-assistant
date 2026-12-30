@@ -17,11 +17,13 @@ from google.adk.agents import LlmAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.context import Context
 from google.adk.agents.context_cache_config import ContextCacheConfig
-from google.adk.apps import App
+from google.adk.apps import App, ResumabilityConfig
 from google.adk.apps.app import EventsCompactionConfig
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
 from google.adk.models.base_llm import BaseLlm
+from google.adk.plugins import ReflectAndRetryToolPlugin
 from google.adk.tools import google_search
 from google.adk.tools.preload_memory_tool import PreloadMemoryTool
 from google.adk.workflow import JoinNode, RetryConfig, Workflow, node
@@ -35,6 +37,9 @@ from .citations import (
 from .config import AgentSettings, build_gemini_model
 from .observability import ObservabilityPlugin, emit_structured_log
 from .pdf_generator import generate_report_pdf
+from .pii_redactor import PiiRedactor
+from .plugins import GuidedToolErrorRecoveryPlugin, PiiRedactionPlugin
+from .plugins.pii_redaction import sanitize_session_for_memory
 from .progress_store import ProgressStore, make_agent_event
 from .schemas import (
     CitationSource,
@@ -101,6 +106,7 @@ def _parse_run_request(node_input: Any, ctx: Context) -> ResearchRunRequest:
         user_id=str(user_id),
         session_id=session_id,
         topic=raw_text or "General research overview",
+        require_plan_approval=False,
     )
 
 
@@ -165,15 +171,33 @@ def _format_findings_dossier(findings: list[SubTopicFindings]) -> str:
     return "\n".join(blocks)
 
 
-async def _persist_session_memory_callback(
-    callback_context: CallbackContext,
-) -> types.Content | None:
-    """After-agent callback persisting completed insights to Vertex AI Memory Bank."""
-    try:
-        await callback_context.add_session_to_memory()
-    except Exception as exc:
-        logger.debug("Skipping after_agent add_session_to_memory: %s", exc)
-    return None
+def _make_memory_persist_callback(
+    pii_plugin: PiiRedactionPlugin,
+):
+    """Build an after_agent_callback that actively scrubs PII before Memory Bank persistence."""
+
+    async def _persist_session_memory_callback(
+        callback_context: CallbackContext,
+    ) -> types.Content | None:
+        try:
+            inv_ctx = getattr(callback_context, "_invocation_context", None)
+            session = getattr(inv_ctx, "session", None)
+            if session is not None:
+                cnt, fnd, eng = sanitize_session_for_memory(
+                    session, redactor=pii_plugin.redactor
+                )
+                pii_plugin.record_external_redactions(
+                    callback_context.invocation_id,
+                    count=cnt,
+                    findings=fnd,
+                    engine=eng,
+                )
+            await callback_context.add_session_to_memory()
+        except Exception as exc:
+            logger.debug("Skipping after_agent add_session_to_memory: %s", exc)
+        return None
+
+    return _persist_session_memory_callback
 
 
 def build_research_workflow(
@@ -182,8 +206,10 @@ def build_research_workflow(
     model: str | BaseLlm | None = None,
     progress_store: ProgressStore | None = None,
     observability_plugin: ObservabilityPlugin | None = None,
+    pii_plugin: PiiRedactionPlugin | None = None,
+    tool_recovery_plugin: GuidedToolErrorRecoveryPlugin | None = None,
     include_search_tools: bool = True,
-) -> tuple[Workflow, ProgressStore, ObservabilityPlugin]:
+) -> tuple[Workflow, ProgressStore, ObservabilityPlugin, PiiRedactionPlugin, GuidedToolErrorRecoveryPlugin]:
     """Construct the complete ADK v2 multi-agent research ``Workflow``.
 
     Accepting an optional ``model`` (including a mocked ``BaseLlm`` in unit tests)
@@ -191,8 +217,16 @@ def build_research_workflow(
     """
     cfg = settings or AgentSettings.from_env()
     llm = model if model is not None else build_gemini_model(cfg)
+    redactor = PiiRedactor(
+        project_id=cfg.gcp_project_id,
+        enable_cloud_dlp=cfg.enable_cloud_dlp,
+    )
+    active_pii_plugin = pii_plugin or PiiRedactionPlugin(redactor=redactor)
+    active_recovery_plugin = tool_recovery_plugin or GuidedToolErrorRecoveryPlugin(
+        max_attempts=3, redactor=redactor
+    )
     store = progress_store or ProgressStore(cfg)
-    obs = observability_plugin or ObservabilityPlugin(cfg)
+    obs = observability_plugin or ObservabilityPlugin(cfg, redactor=redactor)
     # Use ADK native google_search only (without url_context page crawling) for fast, grounded search
     search_tools: list[Any] = [google_search] if include_search_tools else []
     fast_thinking_config = types.GenerateContentConfig(
@@ -209,6 +243,68 @@ def build_research_workflow(
         report_id = req.report_id
         session_id = req.session_id or (ctx.session.id if ctx.session else "")
 
+        # Cold-container deterministic resume path when session has no prior interrupt event
+        if req.mode == "resume":
+            resume_payload = dict(req.resume_payload or {})
+            raw_plan = resume_payload.get("pending_plan") or {}
+            subtopics_raw = (
+                resume_payload.get("subtopics")
+                or (raw_plan.get("subtopics") if isinstance(raw_plan, dict) else None)
+                or []
+            )
+            plan_obj = ResearchPlan(
+                research_angle=str(
+                    (raw_plan.get("research_angle") if isinstance(raw_plan, dict) else "")
+                    or f"Investigate {req.topic}"
+                ),
+                category=str(
+                    (raw_plan.get("category") if isinstance(raw_plan, dict) else "")
+                    or "Deep Research"
+                ),
+                subtopics=[
+                    s if isinstance(s, SubTopicPlan) else SubTopicPlan.model_validate(s)
+                    for s in subtopics_raw
+                ],
+            )
+            focus_txt = ", ".join(req.focus_areas) if req.focus_areas else "Comprehensive balanced coverage"
+            resume_state: dict[str, Any] = {
+                "report_id": report_id,
+                "user_id": req.user_id,
+                "session_id": session_id,
+                "topic": req.topic,
+                "depth": req.depth,
+                "focus_areas": req.focus_areas,
+                "focus_areas_text": focus_txt,
+                "mode": "resume",
+                "require_plan_approval": False,
+                "hitl_interrupt_id": req.interrupt_id or f"approve_plan_{report_id}",
+                "cold_resume_payload": resume_payload,
+                "amendment_instruction": req.amendment_instruction or "",
+                "amendment_context": "",
+                "prior_report": req.prior_report,
+                "target_version": req.target_version,
+                "run_started_epoch": time.time(),
+                "review_iteration": 0,
+                "prelim_citations": list(ctx.state.get("prelim_citations") or []),
+                "prelim_queries": list(ctx.state.get("prelim_queries") or []),
+                "refiner_citations": [],
+                "refiner_queries": [],
+                "refinement_notes": [],
+                "recalled_memories": list(ctx.state.get("recalled_memories") or []),
+                "recalled_memories_text": str(
+                    ctx.state.get("recalled_memories_text") or "No prior user preferences recalled."
+                ),
+            }
+            obs.record_node_span(
+                invocation_id=ctx.invocation_id,
+                name="node:context_loader",
+                duration_ms=(time.monotonic_ns() - started_ns) // 1_000_000,
+                attributes={"report_id": report_id, "mode": "resume", "depth": req.depth},
+                state=resume_state,
+            )
+            return Event(output=plan_obj.model_dump(), route="resume", state=resume_state)
+
+        effective_require_approval = bool(req.require_plan_approval and req.mode == "new")
         store.init_run(
             report_id=report_id,
             user_id=req.user_id,
@@ -217,6 +313,7 @@ def build_research_workflow(
             depth=req.depth,
             focus_areas=req.focus_areas,
             target_version=req.target_version,
+            require_plan_approval=effective_require_approval,
         )
 
         amendment_block = ""
@@ -252,6 +349,10 @@ def build_research_workflow(
             "focus_areas": req.focus_areas,
             "focus_areas_text": focus_txt,
             "mode": req.mode,
+            "require_plan_approval": effective_require_approval,
+            "hitl_interrupt_id": req.interrupt_id or (f"approve_plan_{report_id}" if report_id else ""),
+            "cold_resume_payload": None,
+            "approval_notes": "",
             "amendment_instruction": req.amendment_instruction or "",
             "amendment_context": amendment_block,
             "prior_report": req.prior_report,
@@ -301,7 +402,7 @@ def build_research_workflow(
                 ),
             ],
         )
-        return Event(output=prelim_prompt, state=state_updates)
+        return Event(output=prelim_prompt, route="start", state=state_updates)
 
     # ------------------------------------------------------------------
     # Node 2a: prelim_researcher (grounded search-only LlmAgent)
@@ -454,6 +555,215 @@ def build_research_workflow(
     )
 
     # ------------------------------------------------------------------
+    # Node 3b: plan_approval_gate (ADK v2 HITL RequestInput pause & resume)
+    # ------------------------------------------------------------------
+    @node(name="plan_approval_gate", rerun_on_resume=True)
+    async def plan_approval_gate(ctx: Context, node_input: Any):
+        started_ns = time.monotonic_ns()
+        report_id = str(ctx.state.get("report_id") or "")
+        session_id = str(ctx.state.get("session_id") or (ctx.session.id if ctx.session else ""))
+        topic = str(ctx.state.get("topic") or "")
+        depth = str(ctx.state.get("depth") or "standard")
+        mode = str(ctx.state.get("mode") or "new")
+        require_approval = bool(ctx.state.get("require_plan_approval", False))
+
+        plan = (
+            node_input
+            if isinstance(node_input, ResearchPlan)
+            else ResearchPlan.model_validate(node_input)
+        )
+        max_tracks = 5 if depth == "comprehensive" else 3
+        trimmed_subtopics = list(plan.subtopics[:max_tracks])
+        if not trimmed_subtopics:
+            trimmed_subtopics = [
+                SubTopicPlan(
+                    id="core-overview",
+                    title=f"Core Analysis: {topic}",
+                    research_questions=[f"What are the key facts and metrics for {topic}?"],
+                    suggested_visual_type="bar",
+                    key_metrics_to_find=["Key quantitative benchmarks"],
+                )
+            ]
+        plan = plan.model_copy(update={"subtopics": trimmed_subtopics})
+
+        interrupt_id = (
+            str(ctx.state.get("hitl_interrupt_id") or "").strip()
+            or (f"approve_plan_{report_id}" if report_id else f"approve_plan_{session_id or 'default'}")
+        )
+
+        # Check native ADK v2 ctx.resume_inputs first, then cold-container resume fallback
+        resume_decision: Any = None
+        if ctx.resume_inputs:
+            resume_decision = ctx.resume_inputs.get(interrupt_id)
+            if resume_decision is None:
+                resume_decision = next(iter(ctx.resume_inputs.values()), None)
+        if resume_decision is None and ctx.state.get("cold_resume_payload") is not None:
+            resume_decision = ctx.state.get("cold_resume_payload")
+
+        # Pause for human confirmation if enabled and no decision received yet
+        if require_approval and mode == "new" and resume_decision is None:
+            pending_plan_dict = {
+                "title_idea": topic,
+                "research_angle": plan.research_angle,
+                "category": plan.category,
+                "subtopics": [s.model_dump() for s in plan.subtopics],
+            }
+            store.pause_for_approval(
+                report_id=report_id,
+                session_id=session_id,
+                interrupt_id=interrupt_id,
+                invocation_id=ctx.invocation_id,
+                pending_plan=pending_plan_dict,
+            )
+            obs.record_node_span(
+                invocation_id=ctx.invocation_id,
+                name="node:plan_approval_gate",
+                duration_ms=(time.monotonic_ns() - started_ns) // 1_000_000,
+                attributes={
+                    "hitl_action": "paused",
+                    "interrupt_id": interrupt_id,
+                    "subtopics_count": len(plan.subtopics),
+                },
+                state=ctx.state,
+            )
+            yield Event(
+                state={
+                    "hitl_interrupt_id": interrupt_id,
+                    "hitl_invocation_id": ctx.invocation_id,
+                    "pending_plan": pending_plan_dict,
+                }
+            )
+            yield RequestInput(
+                interrupt_id=interrupt_id,
+                message=(
+                    f"Please review and confirm (or edit) the proposed {len(plan.subtopics)}-track "
+                    f"research plan for '{topic}' before launching parallel sub-agents."
+                ),
+                payload=pending_plan_dict,
+            )
+            return
+
+        # Process human decision (approved, edited, or cancelled)
+        if resume_decision is not None:
+            decision_dict = (
+                resume_decision
+                if isinstance(resume_decision, dict)
+                else {"approved": bool(resume_decision)}
+            )
+            approved = bool(decision_dict.get("approved", True))
+            notes = str(decision_dict.get("notes") or "").strip()
+
+            if not approved:
+                store.cancel_run(report_id=report_id, notes=notes)
+                obs.record_node_span(
+                    invocation_id=ctx.invocation_id,
+                    name="node:plan_approval_gate",
+                    duration_ms=(time.monotonic_ns() - started_ns) // 1_000_000,
+                    attributes={"hitl_action": "cancelled", "interrupt_id": interrupt_id},
+                    state=ctx.state,
+                )
+                yield Event(
+                    output={
+                        "status": "cancelled",
+                        "report_id": report_id,
+                        "session_id": session_id,
+                        "notes": notes,
+                    },
+                    route="cancel",
+                    state={"cancelled": True, "pending_plan": None},
+                )
+                return
+
+            edited = False
+            user_subtopics = decision_dict.get("subtopics")
+            if isinstance(user_subtopics, list) and len(user_subtopics) > 0:
+                normalized_subs: list[SubTopicPlan] = []
+                for idx, item in enumerate(user_subtopics[:5], start=1):
+                    if isinstance(item, SubTopicPlan):
+                        normalized_subs.append(item)
+                    elif isinstance(item, dict) and str(item.get("title") or "").strip():
+                        normalized_subs.append(
+                            SubTopicPlan(
+                                id=str(item.get("id") or _slugify(str(item.get("title")), f"track-{idx}")),
+                                title=str(item.get("title")).strip(),
+                                research_questions=[
+                                    str(q).strip()
+                                    for q in (item.get("research_questions") or [])
+                                    if str(q).strip()
+                                ]
+                                or [f"Investigate {item.get('title')}"],
+                                suggested_visual_type=(
+                                    item.get("suggested_visual_type")
+                                    if item.get("suggested_visual_type")
+                                    in {"bar", "line", "area", "pie", "composed", "timeline", "table"}
+                                    else "bar"
+                                ),
+                                key_metrics_to_find=[
+                                    str(m).strip()
+                                    for m in (item.get("key_metrics_to_find") or [])
+                                    if str(m).strip()
+                                ],
+                            )
+                        )
+                if normalized_subs:
+                    orig_dump = [s.model_dump() for s in plan.subtopics]
+                    new_dump = [s.model_dump() for s in normalized_subs]
+                    edited = orig_dump != new_dump
+                    plan = plan.model_copy(update={"subtopics": normalized_subs})
+
+            store.record_plan_approved(
+                report_id=report_id,
+                notes=notes,
+                edited=edited,
+                subtopics_count=len(plan.subtopics),
+            )
+            obs.record_node_span(
+                invocation_id=ctx.invocation_id,
+                name="node:plan_approval_gate",
+                duration_ms=(time.monotonic_ns() - started_ns) // 1_000_000,
+                attributes={
+                    "hitl_action": "approved",
+                    "edited": edited,
+                    "subtopics_count": len(plan.subtopics),
+                },
+                state=ctx.state,
+            )
+            yield Event(
+                output=plan.model_dump(),
+                route="approved",
+                state={
+                    "approval_notes": notes,
+                    "plan_edited_by_user": edited,
+                    "pending_plan": None,
+                    "cold_resume_payload": None,
+                },
+            )
+            return
+
+        # Auto-approved (require_plan_approval=False or amend mode)
+        yield Event(output=plan.model_dump(), route="approved")
+
+    @node(name="cancel_handler")
+    async def cancel_handler(ctx: Context, node_input: Any):
+        payload = (
+            node_input
+            if isinstance(node_input, dict)
+            else {
+                "status": "cancelled",
+                "report_id": str(ctx.state.get("report_id") or ""),
+                "session_id": str(ctx.state.get("session_id") or ""),
+            }
+        )
+        yield Event(
+            author="cancel_handler",
+            content=types.Content(
+                role="model",
+                parts=[types.Part.from_text(text=json.dumps(payload, default=str))],
+            ),
+        )
+        yield Event(author="cancel_handler", output=payload)
+
+    # ------------------------------------------------------------------
     # Node 4: split_subtopics (@node)
     # ------------------------------------------------------------------
     @node(name="split_subtopics")
@@ -469,8 +779,15 @@ def build_research_workflow(
         depth = str(ctx.state.get("depth") or "standard")
         recalled = list(ctx.state.get("recalled_memories") or [])
         amendment_instruction = str(ctx.state.get("amendment_instruction") or "") or None
+        approval_notes = str(ctx.state.get("approval_notes") or "").strip()
+        if approval_notes:
+            amendment_instruction = (
+                f"{amendment_instruction}\nUser steering notes: {approval_notes}".strip()
+                if amendment_instruction
+                else f"User steering notes: {approval_notes}"
+            )
 
-        max_tracks = 5 if depth == "comprehensive" else 3
+        max_tracks = 5 if (depth == "comprehensive" or ctx.state.get("plan_edited_by_user")) else 3
         subtopics = plan.subtopics[:max_tracks]
         if not subtopics:
             subtopics = [
@@ -863,7 +1180,7 @@ def build_research_workflow(
         tools=[PreloadMemoryTool()],
         output_schema=ConsolidatorReportDraft,
         output_key="draft_report_raw",
-        after_agent_callback=_persist_session_memory_callback,
+        after_agent_callback=_make_memory_persist_callback(active_pii_plugin),
     )
 
     @node(name="normalize_report")
@@ -1303,7 +1620,29 @@ def build_research_workflow(
             invocation_id=ctx.invocation_id,
             report_id=report_id or None,
         )
-        telemetry = telemetry.model_copy(update={"review_iterations": review_iterations})
+        # Scrub PII from session events BEFORE Vertex AI Memory Bank persistence
+        try:
+            if ctx.session is not None:
+                cnt, fnd, eng = sanitize_session_for_memory(
+                    ctx.session, redactor=active_pii_plugin.redactor
+                )
+                active_pii_plugin.record_external_redactions(
+                    ctx.invocation_id, count=cnt, findings=fnd, engine=eng
+                )
+            await ctx.add_session_to_memory()
+        except Exception as exc:
+            logger.debug("Skipping publisher add_session_to_memory: %s", exc)
+
+        pii_stats = active_pii_plugin.get_stats(ctx.invocation_id)
+        telemetry = telemetry.model_copy(
+            update={
+                "review_iterations": review_iterations,
+                "pii_redactions_count": max(
+                    telemetry.pii_redactions_count, int(pii_stats["pii_redactions_count"])
+                ),
+                "dlp_engine": str(pii_stats["dlp_engine"] or telemetry.dlp_engine),
+            }
+        )
 
         store.complete_run(
             report_id=report_id,
@@ -1317,12 +1656,6 @@ def build_research_workflow(
             pdf_available=pdf_available,
             recalled_memories=recalled_memories,
         )
-
-        # Persist completed research session into Vertex AI Memory Bank
-        try:
-            await ctx.add_session_to_memory()
-        except Exception as exc:
-            logger.debug("Skipping publisher add_session_to_memory: %s", exc)
 
         publish_result = PublishResult(
             report_id=report_id,
@@ -1361,17 +1694,21 @@ def build_research_workflow(
         name="deep_research_workflow",
         description=(
             "ADK v2 graph workflow performing preliminary search, Memory Bank recall, "
-            "parallel sub-topic grounded research, infographic consolidation, iterative "
-            "holistic quality review, and editorial PDF publishing."
+            "HITL plan confirmation gate, parallel sub-topic grounded research, infographic "
+            "consolidation, iterative holistic quality review, and editorial PDF publishing."
         ),
         max_concurrency=cfg.max_parallel_subtopics + 2,
         edges=[
             ("START", context_loader),
-            (context_loader, (prelim_researcher, memory_recaller)),
+            (
+                context_loader,
+                {"start": (prelim_researcher, memory_recaller), "resume": plan_approval_gate},
+            ),
             ((prelim_researcher, memory_recaller), initial_context_join),
             (initial_context_join, prepare_plan),
             (prepare_plan, planner),
-            (planner, split_subtopics),
+            (planner, plan_approval_gate),
+            (plan_approval_gate, {"approved": split_subtopics, "cancel": cancel_handler}),
             (split_subtopics, subtopic_researcher_worker),
             (subtopic_researcher_worker, collect_findings),
             (collect_findings, consolidator),
@@ -1382,7 +1719,7 @@ def build_research_workflow(
             (refiner, consolidator),
         ],
     )
-    return workflow, store, obs
+    return workflow, store, obs, active_pii_plugin, active_recovery_plugin
 
 
 def build_research_app(
@@ -1391,17 +1728,21 @@ def build_research_app(
     model: str | BaseLlm | None = None,
     progress_store: ProgressStore | None = None,
     observability_plugin: ObservabilityPlugin | None = None,
+    pii_plugin: PiiRedactionPlugin | None = None,
+    tool_recovery_plugin: GuidedToolErrorRecoveryPlugin | None = None,
     include_search_tools: bool = True,
     app_name: str = "app",
 ) -> tuple[App, Workflow, ProgressStore, ObservabilityPlugin]:
-    """Construct the ADK ``App`` wrapping the multi-agent research ``Workflow``."""
+    """Construct the ADK ``App`` wrapping the resumable multi-agent research ``Workflow``."""
     cfg = settings or AgentSettings.from_env()
     llm = model if model is not None else build_gemini_model(cfg)
-    workflow, store, obs = build_research_workflow(
+    workflow, store, obs, active_pii, active_recovery = build_research_workflow(
         settings=cfg,
         model=llm,
         progress_store=progress_store,
         observability_plugin=observability_plugin,
+        pii_plugin=pii_plugin,
+        tool_recovery_plugin=tool_recovery_plugin,
         include_search_tools=include_search_tools,
     )
     context_cache = (
@@ -1413,10 +1754,15 @@ def build_research_app(
         if cfg.enable_context_cache
         else None
     )
+    reflect_retry = ReflectAndRetryToolPlugin(
+        max_retries=3,
+        throw_exception_if_retry_exceeded=False,
+    )
     adk_app = App(
         name=app_name,
         root_agent=workflow,
-        plugins=[obs],
+        plugins=[active_recovery, reflect_retry, active_pii, obs],
+        resumability_config=ResumabilityConfig(is_resumable=True),
         context_cache_config=context_cache,
         events_compaction_config=EventsCompactionConfig(
             token_threshold=32000,

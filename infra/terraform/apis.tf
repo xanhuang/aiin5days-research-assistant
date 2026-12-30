@@ -16,6 +16,7 @@ locals {
     "run.googleapis.com",
     "cloudbuild.googleapis.com",
     "artifactregistry.googleapis.com",
+    "dlp.googleapis.com",
     "firestore.googleapis.com",
     "storage.googleapis.com",
     "cloudtasks.googleapis.com",

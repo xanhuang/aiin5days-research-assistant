@@ -23,6 +23,8 @@ def test_health_endpoint(api_client):
     assert data["region"] == "us-central1"
     assert data["agent_runtime_configured"] is False
     assert data["mode"] == "local"
+    assert data["dlp_enabled"] is False
+    assert data["pii_redaction_engine"] == "regex_fallback"
     assert "timestamp" in data
     assert "X-Trace-Id" in resp.headers
 
@@ -80,8 +82,105 @@ def test_start_research_creates_doc_and_enqueues_task(api_client, local_store: L
     task_payload, tp = local_store.dispatched_tasks[0]
     assert task_payload["report_id"] == data["report_id"]
     assert task_payload["mode"] == "new"
+    assert task_payload["require_plan_approval"] is True
     assert task_payload["target_version"] == 1
     assert tp.startswith("00-11112222333344445555666677778888-")
+
+
+def test_hitl_approve_and_cancel_endpoints(api_client, local_store: LocalResearchStore):
+    # Create report and move it into awaiting_approval state
+    start = api_client.post(
+        "/api/research",
+        json={"topic": "Quantum computing 2026", "require_plan_approval": True},
+    )
+    assert start.status_code == 202
+    rid = start.get_json()["report_id"]
+
+    # Approving before awaiting_approval returns 409
+    assert (
+        api_client.post(f"/api/reports/{rid}/approve", json={"approved": True}).status_code == 409
+    )
+
+    local_store.update_report(
+        rid,
+        {
+            "status": "awaiting_approval",
+            "progress_pct": 26,
+            "hitl_interrupt_id": f"approve_plan_{rid}",
+            "pending_plan": {
+                "title_idea": "Quantum Computing 2026",
+                "research_angle": "Hardware & error correction benchmarks",
+                "subtopics": [
+                    {
+                        "id": "sub_1",
+                        "title": "Logical Qubits",
+                        "research_questions": ["What are logical error rates?"],
+                        "suggested_visual_type": "line",
+                        "key_metrics_to_find": ["Logical error rate"],
+                    }
+                ],
+            },
+            "active_nodes": ["plan_approval_gate"],
+        },
+    )
+
+    # Approve with edited subtopics and steering notes containing PII (should be scrubbed!)
+    app_resp = api_client.post(
+        f"/api/reports/{rid}/approve",
+        json={
+            "approved": True,
+            "notes": "Focus on fault tolerance; cc analyst@example.com",
+            "subtopics": [
+                {
+                    "id": "sub_custom",
+                    "title": "Fault-Tolerant Logical Qubits",
+                    "research_questions": ["Compare Willow vs neutral atom error rates"],
+                }
+            ],
+        },
+    )
+    assert app_resp.status_code == 202
+    app_data = app_resp.get_json()
+    assert app_data["status"] == "researching"
+    assert app_data["resumed"] is True
+
+    updated = local_store.get_report(rid)
+    assert updated is not None
+    assert updated["status"] == "researching"
+    assert updated["approval_decision"]["approved"] is True
+    assert updated["approval_decision"]["edited"] is True
+    assert "analyst@example.com" not in updated["approval_decision"]["notes"]
+    assert "[REDACTED_EMAIL_ADDRESS]" in updated["approval_decision"]["notes"]
+    assert updated["pending_plan"]["subtopics"][0]["id"] == "sub_custom"
+
+    resume_task, _ = local_store.dispatched_tasks[-1]
+    assert resume_task["mode"] == "resume"
+    assert resume_task["interrupt_id"] == f"approve_plan_{rid}"
+    assert resume_task["resume_payload"]["approved"] is True
+    assert len(resume_task["resume_payload"]["subtopics"]) == 1
+
+    # Test cancel path (approved: false)
+    start2 = api_client.post("/api/research", json={"topic": "Test cancel"})
+    rid2 = start2.get_json()["report_id"]
+    local_store.update_report(
+        rid2,
+        {"status": "awaiting_approval", "active_nodes": ["plan_approval_gate"]},
+    )
+    cancel_resp = api_client.post(
+        f"/api/reports/{rid2}/approve",
+        json={"approved": False, "notes": "Out of scope"},
+    )
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.get_json() == {"report_id": rid2, "status": "cancelled"}
+    cancelled = local_store.get_report(rid2)
+    assert cancelled is not None
+    assert cancelled["status"] == "cancelled"
+    assert cancelled["active_nodes"] == []
+    assert cancelled["approval_decision"]["approved"] is False
+
+    # Validation checks
+    assert api_client.post("/api/reports/rep_missing/approve", json={"approved": True}).status_code == 404
+    assert api_client.post(f"/api/reports/{rid2}/approve", json={"approved": "yes"}).status_code == 400
 
 
 def test_start_research_validation_errors(api_client):

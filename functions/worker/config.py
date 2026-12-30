@@ -30,6 +30,7 @@ class WorkerConfig:
     firestore_database: str
     agent_timeout_seconds: float
     enable_cloud_trace: bool
+    enable_cloud_dlp: bool = False
 
     def parsed_agent_runtime(self) -> tuple[str, str]:
         """Return (location, full_resource_name) for the Vertex AI Reasoning Engine."""
@@ -104,6 +105,8 @@ class WorkerConfig:
         running_on_gcp = bool(os.getenv("K_SERVICE"))
         explicit_trace = _parse_bool(os.getenv("ENABLE_CLOUD_TRACE"))
         enable_cloud_trace = explicit_trace if explicit_trace is not None else running_on_gcp
+        explicit_dlp = _parse_bool(os.getenv("ENABLE_CLOUD_DLP"))
+        enable_cloud_dlp = explicit_dlp if explicit_dlp is not None else running_on_gcp
 
         return cls(
             project_id=project_id,
@@ -117,4 +120,5 @@ class WorkerConfig:
             firestore_database=firestore_database,
             agent_timeout_seconds=agent_timeout_seconds,
             enable_cloud_trace=enable_cloud_trace,
+            enable_cloud_dlp=enable_cloud_dlp,
         )

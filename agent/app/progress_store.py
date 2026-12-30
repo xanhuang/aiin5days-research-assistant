@@ -49,6 +49,7 @@ EventKind = Literal[
     "review",
     "refine",
     "publish",
+    "approval",
 ]
 EventStatus = Literal["running", "completed", "failed"]
 
@@ -192,6 +193,72 @@ class ProgressStore:
         except Exception as exc:
             logger.warning("Firestore update failed for %s: %s", report_id, exc)
 
+    def _read_doc(self, report_id: str) -> dict[str, Any] | None:
+        if not report_id:
+            return None
+        db = self._get_firestore()
+        if db is None:
+            return None
+        try:
+            snap = db.collection("research_reports").document(report_id).get()
+            if getattr(snap, "exists", False):
+                data = snap.to_dict()
+                return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.warning("Firestore hydration read failed for %s: %s", report_id, exc)
+        return None
+
+    def _hydrate_from_firestore_if_missing(self, report_id: str) -> None:
+        """Hydrate prior stages, memories, and agent_events from Firestore on cold-container resume."""
+        if not report_id:
+            return
+        with self._lock:
+            already_cached = report_id in self._agent_events_by_report
+        if already_cached:
+            return
+
+        doc = self._read_doc(report_id)
+        if not doc:
+            return
+
+        with self._lock:
+            if report_id in self._agent_events_by_report:
+                return
+            raw_events = doc.get("agent_events") or []
+            hydrated_events: list[AgentDelegationEvent] = []
+            for item in raw_events:
+                try:
+                    hydrated_events.append(
+                        item
+                        if isinstance(item, AgentDelegationEvent)
+                        else AgentDelegationEvent.model_validate(item)
+                    )
+                except Exception:
+                    pass
+            self._agent_events_by_report[report_id] = hydrated_events[-MAX_AGENT_EVENTS:]
+
+            raw_stages = doc.get("stages") or []
+            if raw_stages:
+                stages_map = {s.id: s for s in default_stages()}
+                for item in raw_stages:
+                    try:
+                        st = (
+                            item
+                            if isinstance(item, PipelineStageStatus)
+                            else PipelineStageStatus.model_validate(item)
+                        )
+                        stages_map[st.id] = st
+                    except Exception:
+                        pass
+                self._stages_by_report[report_id] = stages_map
+
+            raw_memories = doc.get("recalled_memories") or []
+            if isinstance(raw_memories, list) and report_id not in self._memories_by_report:
+                self._memories_by_report[report_id] = [str(m) for m in raw_memories]
+
+            if doc.get("review_iteration") is not None and report_id not in self._review_iter_by_report:
+                self._review_iter_by_report[report_id] = int(doc["review_iteration"])
+
     def _write_version_doc(self, report_id: str, version: int, payload: dict[str, Any]) -> None:
         if not report_id:
             return
@@ -257,6 +324,7 @@ class ProgressStore:
         depth: str,
         focus_areas: list[str],
         target_version: int = 1,
+        require_plan_approval: bool = True,
     ) -> None:
         if not report_id:
             return
@@ -305,6 +373,10 @@ class ProgressStore:
             "active_nodes": active_nodes,
             "review_iteration": 0,
             "agent_events": agent_events,
+            "require_plan_approval": require_plan_approval,
+            "hitl_interrupt_id": None,
+            "pending_plan": None,
+            "approval_decision": None,
             "pending_version": target_version,
             "error": None,
             "updated_at": now,
@@ -839,6 +911,189 @@ class ProgressStore:
                 "type": "error",
                 "report_id": report_id,
                 "error": error_message[:500],
+                "active_nodes": [],
+                "review_iteration": cur_rev,
+                "agent_events": events_dump,
+            },
+        )
+
+    def pause_for_approval(
+        self,
+        *,
+        report_id: str,
+        session_id: str,
+        interrupt_id: str,
+        invocation_id: str,
+        pending_plan: dict[str, Any],
+    ) -> None:
+        """Persist HITL awaiting_approval state and emit NDJSON pause event."""
+        if not report_id:
+            return
+        now = _utc_now()
+        subtopics_count = len(pending_plan.get("subtopics") or [])
+        evt = make_agent_event(
+            from_agent="planner",
+            to_agent="plan_approval_gate",
+            node_id="plan_approval_gate",
+            kind="approval",
+            label="Awaiting Human Plan Confirmation",
+            detail=f"Proposed {subtopics_count} parallel research sub-topics — waiting for your approval",
+            status="running",
+            timestamp=now,
+        )
+        with self._lock:
+            self._active_nodes_by_report[report_id] = ["plan_approval_gate"]
+            self._progress_pct_by_report[report_id] = 24
+            self._current_stage_name_by_report[report_id] = "planning"
+            self._append_events_locked(report_id, [evt])
+            cur_rev = self._review_iter_by_report.get(report_id, 0)
+            stages_dump = self._snapshot_stages(report_id)
+            subtopics_dump = self._snapshot_subtopics(report_id)
+            memories = list(self._memories_by_report.get(report_id) or [])
+            events_dump = self._snapshot_agent_events(report_id)
+
+        self._write_doc(
+            report_id,
+            {
+                "status": "awaiting_approval",
+                "progress_pct": 24,
+                "current_stage": "Awaiting your plan confirmation...",
+                "require_plan_approval": True,
+                "hitl_interrupt_id": interrupt_id,
+                "hitl_invocation_id": invocation_id,
+                "pending_plan": pending_plan,
+                "stages": stages_dump,
+                "active_nodes": ["plan_approval_gate"],
+                "review_iteration": cur_rev,
+                "agent_events": events_dump,
+                "updated_at": now,
+            },
+        )
+        self._notify(
+            report_id,
+            {
+                "type": "awaiting_approval",
+                "report_id": report_id,
+                "session_id": session_id,
+                "interrupt_id": interrupt_id,
+                "invocation_id": invocation_id,
+                "pending_plan": pending_plan,
+                "stage": "planning",
+                "progress_pct": 24,
+                "message": "Awaiting your plan confirmation...",
+                "stages": stages_dump,
+                "subtopics": subtopics_dump,
+                "recalled_memories": memories,
+                "active_nodes": ["plan_approval_gate"],
+                "review_iteration": cur_rev,
+                "agent_events": events_dump,
+            },
+        )
+
+    def record_plan_approved(
+        self,
+        *,
+        report_id: str,
+        notes: str = "",
+        edited: bool = False,
+        subtopics_count: int = 0,
+    ) -> None:
+        """Record user HITL approval decision and resume pipeline."""
+        if not report_id:
+            return
+        self._hydrate_from_firestore_if_missing(report_id)
+        now = _utc_now()
+        decision_doc = {
+            "approved": True,
+            "notes": notes,
+            "edited": edited,
+            "decided_at": now,
+        }
+        detail_bits = [f"{subtopics_count} sub-topic(s) confirmed"]
+        if edited:
+            detail_bits.append("edited by user")
+        if notes:
+            detail_bits.append(f"notes: {notes[:80]}")
+        evt = make_agent_event(
+            from_agent="plan_approval_gate",
+            to_agent="split_subtopics",
+            node_id="plan_approval_gate",
+            kind="approval",
+            label="Research Plan Approved by User",
+            detail=" · ".join(detail_bits),
+            status="completed",
+            timestamp=now,
+        )
+        with self._lock:
+            self._append_events_locked(report_id, [evt])
+            cur_rev = self._review_iter_by_report.get(report_id, 0)
+            events_dump = self._snapshot_agent_events(report_id)
+
+        self._write_doc(
+            report_id,
+            {
+                "status": "running",
+                "approval_decision": decision_doc,
+                "agent_events": events_dump,
+                "review_iteration": cur_rev,
+                "updated_at": now,
+            },
+        )
+
+    def cancel_run(
+        self,
+        *,
+        report_id: str,
+        notes: str = "",
+    ) -> None:
+        """Mark a paused HITL research run as cancelled by user."""
+        if not report_id:
+            return
+        self._hydrate_from_firestore_if_missing(report_id)
+        now = _utc_now()
+        decision_doc = {
+            "approved": False,
+            "notes": notes,
+            "edited": False,
+            "decided_at": now,
+        }
+        evt = make_agent_event(
+            from_agent="plan_approval_gate",
+            to_agent="user",
+            node_id="plan_approval_gate",
+            kind="approval",
+            label="Research Plan Cancelled by User",
+            detail=notes[:160] if notes else "User cancelled before launching parallel sub-agents",
+            status="failed",
+            timestamp=now,
+        )
+        with self._lock:
+            self._active_nodes_by_report[report_id] = []
+            self._append_events_locked(report_id, [evt])
+            cur_rev = self._review_iter_by_report.get(report_id, 0)
+            stages_dump = self._snapshot_stages(report_id)
+            events_dump = self._snapshot_agent_events(report_id)
+
+        self._write_doc(
+            report_id,
+            {
+                "status": "cancelled",
+                "current_stage": "Cancelled by user",
+                "stages": stages_dump,
+                "active_nodes": [],
+                "review_iteration": cur_rev,
+                "agent_events": events_dump,
+                "approval_decision": decision_doc,
+                "pending_version": None,
+                "updated_at": now,
+            },
+        )
+        self._notify(
+            report_id,
+            {
+                "type": "cancelled",
+                "report_id": report_id,
+                "status": "cancelled",
                 "active_nodes": [],
                 "review_iteration": cur_rev,
                 "agent_events": events_dump,

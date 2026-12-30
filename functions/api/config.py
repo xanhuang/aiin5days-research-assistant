@@ -33,6 +33,7 @@ class ApiConfig:
     cors_allow_origins: str
     local_dev_mode: bool
     enable_cloud_trace: bool
+    enable_cloud_dlp: bool = False
 
     @property
     def agent_runtime_configured(self) -> bool:
@@ -104,6 +105,12 @@ class ApiConfig:
         else:
             enable_cloud_trace = running_on_gcp and not local_dev_mode
 
+        explicit_dlp = _parse_bool(os.getenv("ENABLE_CLOUD_DLP"))
+        if explicit_dlp is not None:
+            enable_cloud_dlp = explicit_dlp and not local_dev_mode
+        else:
+            enable_cloud_dlp = running_on_gcp and not local_dev_mode
+
         return cls(
             project_id=project_id,
             region=region,
@@ -119,4 +126,5 @@ class ApiConfig:
             cors_allow_origins=cors_allow_origins,
             local_dev_mode=local_dev_mode,
             enable_cloud_trace=enable_cloud_trace,
+            enable_cloud_dlp=enable_cloud_dlp,
         )

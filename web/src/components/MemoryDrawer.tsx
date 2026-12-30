@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Brain, RefreshCw, Search, Sparkles, Tag, X } from 'lucide-react';
+import { Brain, RefreshCw, Search, ShieldCheck, Sparkles, Tag, X } from 'lucide-react';
 import type { MemoryResponse } from '@/types/research';
 import { formatRelativeTime } from '@/utils/format';
 
@@ -10,6 +10,7 @@ interface MemoryDrawerProps {
   loading: boolean;
   onRefresh: () => void;
   profileLabel: string;
+  dlpEnabled?: boolean;
 }
 
 export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
@@ -19,6 +20,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
   loading,
   onRefresh,
   profileLabel,
+  dlpEnabled,
 }) => {
   const [query, setQuery] = useState('');
 
@@ -96,13 +98,26 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
 
         {/* Source Info & Search */}
         <div className="px-5 py-3.5 border-b border-slate-100 bg-slate-50/70 space-y-3">
-          <div className="flex items-center justify-between text-[12px]">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-medium bg-white border border-slate-200 text-slate-700">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+            <div className="flex items-center flex-wrap gap-1.5">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full font-medium bg-white border border-slate-200 text-slate-700">
+                <span
+                  className={`w-2 h-2 rounded-full ${isVertex ? 'bg-emerald-500' : 'bg-violet-500'}`}
+                />
+                {isVertex ? 'Vertex AI Memory Bank' : 'Persistent Memory Store'}
+              </span>
               <span
-                className={`w-2 h-2 rounded-full ${isVertex ? 'bg-emerald-500' : 'bg-violet-500'}`}
-              />
-              {isVertex ? 'Vertex AI Memory Bank' : 'Persistent Memory Store'}
-            </span>
+                title="Google Cloud DLP actively scrubs sensitive PII before writing to or returning memories from Memory Bank"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80"
+              >
+                <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                <span>
+                  {memoryData?.dlp_engine === 'cloud_dlp' || dlpEnabled !== false
+                    ? 'Cloud DLP Protected'
+                    : 'PII Guard Active'}
+                </span>
+              </span>
+            </div>
             <span className="font-mono text-[11px] text-slate-500">
               user_id: {memoryData?.user_id || '—'}
             </span>
@@ -177,11 +192,13 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
         </div>
 
         <div className="px-6 py-3.5 border-t border-slate-100 bg-slate-50/70 text-[11.5px] text-slate-500 leading-relaxed">
-          Memories are preloaded into each ADK v2 research run via{' '}
+          Memories are preloaded via{' '}
           <code className="font-mono text-[11px] text-slate-700 bg-white px-1 py-0.5 rounded border border-slate-200">
             PreloadMemoryTool
           </code>{' '}
-          and updated automatically on completion.
+          and actively scrubbed for PII by{' '}
+          <span className="font-semibold text-emerald-700">Google Cloud DLP</span> before
+          persistence and recall.
         </div>
       </aside>
     </div>

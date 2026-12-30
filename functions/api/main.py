@@ -18,6 +18,7 @@ try:
     from .config import ApiConfig
     from .demo_data import initial_stages
     from .observability import ObservabilityService
+    from .pii_redactor import PiiRedactor
     from .storage import (
         GcpResearchStore,
         LocalResearchStore,
@@ -36,6 +37,7 @@ except ImportError:
     from config import ApiConfig  # type: ignore[no-redef]
     from demo_data import initial_stages  # type: ignore[no-redef]
     from observability import ObservabilityService  # type: ignore[no-redef]
+    from pii_redactor import PiiRedactor  # type: ignore[no-redef]
     from storage import (  # type: ignore[no-redef]
         GcpResearchStore,
         LocalResearchStore,
@@ -62,7 +64,11 @@ def create_app(
 ) -> Flask:
     """Application factory for the Research Assistant REST API."""
     cfg = config or ApiConfig.from_env()
-    logger = StructuredLogger("research-api", cfg.project_id)
+    redactor = PiiRedactor(
+        project_id=cfg.project_id,
+        enable_cloud_dlp=cfg.enable_cloud_dlp,
+    )
+    logger = StructuredLogger("research-api", cfg.project_id, redactor=redactor)
     tracer = configure_tracing(
         "research-api",
         cfg.project_id,
@@ -70,15 +76,20 @@ def create_app(
     )
 
     if store is None:
-        store = LocalResearchStore(seed=True) if cfg.local_dev_mode else GcpResearchStore(cfg, logger)
+        store = (
+            LocalResearchStore(seed=True, redactor=redactor)
+            if cfg.local_dev_mode
+            else GcpResearchStore(cfg, logger, redactor=redactor)
+        )
 
-    obs = ObservabilityService(cfg, store, logger)
+    obs = ObservabilityService(cfg, store, logger, redactor=redactor)
 
     flask_app = Flask(__name__)
     flask_app.config["API_CONFIG"] = cfg
     flask_app.config["STORE"] = store
     flask_app.config["OBSERVABILITY"] = obs
     flask_app.config["LOGGER"] = logger
+    flask_app.config["REDACTOR"] = redactor
 
     # ------------------------------------------------------------------
     # CORS + Distributed Trace Context Middleware
@@ -170,6 +181,8 @@ def create_app(
                     "region": cfg.region,
                     "agent_runtime_configured": cfg.agent_runtime_configured,
                     "mode": cfg.mode,
+                    "dlp_enabled": cfg.enable_cloud_dlp,
+                    "pii_redaction_engine": redactor.active_engine,
                     "timestamp": utc_now_iso(),
                 }
             ),
@@ -206,6 +219,11 @@ def create_app(
                 return jsonify({"error": "Field 'focus_areas' must be a list of strings"}), 400
             focus_areas = [x.strip() for x in raw_focus if x.strip()][:10]
 
+        raw_approval = body.get("require_plan_approval", True)
+        if not isinstance(raw_approval, bool):
+            return jsonify({"error": "Field 'require_plan_approval' must be a boolean"}), 400
+        require_plan_approval = raw_approval
+
         report_id = f"rep_{uuid.uuid4().hex[:12]}"
         session_id = f"sess-{uuid.uuid4().hex[:16]}"
         trace_id, span_id = current_trace_ids()
@@ -219,6 +237,10 @@ def create_app(
             "topic": topic,
             "depth": depth,
             "focus_areas": focus_areas,
+            "require_plan_approval": require_plan_approval,
+            "hitl_interrupt_id": None,
+            "pending_plan": None,
+            "approval_decision": None,
             "title": topic,
             "subtitle": "Initializing deep research workflow...",
             "category": "Research",
@@ -267,6 +289,7 @@ def create_app(
             "topic": topic,
             "depth": depth,
             "focus_areas": focus_areas,
+            "require_plan_approval": require_plan_approval,
             "mode": "new",
             "amendment_instruction": None,
             "target_version": 1,
@@ -295,6 +318,7 @@ def create_app(
             session_id=session_id,
             user_id=user_id,
             depth=depth,
+            require_plan_approval=require_plan_approval,
             topic=topic[:120],
         )
         return (
@@ -303,6 +327,243 @@ def create_app(
                     "report_id": report_id,
                     "session_id": session_id,
                     "status": "queued",
+                    "require_plan_approval": require_plan_approval,
+                    "trace_id": trace_id,
+                }
+            ),
+            202,
+        )
+
+    # ------------------------------------------------------------------
+    # 2b. POST /api/reports/<report_id>/approve (HITL Plan Approval Gate)
+    # ------------------------------------------------------------------
+    @flask_app.route("/api/reports/<report_id>/approve", methods=["POST"])
+    def approve_report_plan(report_id: str) -> tuple[Response, int]:
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Request body must be valid JSON"}), 400
+
+        approved = body.get("approved")
+        if not isinstance(approved, bool):
+            return jsonify({"error": "Field 'approved' is required and must be a boolean"}), 400
+
+        existing = store.get_report(report_id)
+        if existing is None:
+            return jsonify({"error": f"Report '{report_id}' not found"}), 404
+
+        if existing.get("status") != "awaiting_approval":
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"Report '{report_id}' is in status '{existing.get('status')}', "
+                            "not 'awaiting_approval'"
+                        )
+                    }
+                ),
+                409,
+            )
+
+        notes_raw = body.get("notes")
+        notes = str(notes_raw).strip()[:2000] if isinstance(notes_raw, str) and notes_raw.strip() else ""
+        if notes:
+            notes = redactor.redact_text(notes).text
+
+        now = utc_now_iso()
+        events = list(existing.get("agent_events") or [])
+        user_id = str(body.get("user_id") or existing.get("user_id") or "default-researcher").strip()
+
+        if not approved:
+            decision = {
+                "approved": False,
+                "notes": notes or None,
+                "edited": False,
+                "decided_at": now,
+            }
+            events.append(
+                {
+                    "id": f"evt_hitl_{uuid.uuid4().hex[:8]}",
+                    "timestamp": now,
+                    "from_agent": "human_reviewer",
+                    "to_agent": "plan_approval_gate",
+                    "node_id": "plan_approval_gate",
+                    "kind": "approval",
+                    "label": "Research Plan Cancelled by User",
+                    "detail": notes or "User declined to proceed with the proposed research plan",
+                    "status": "failed",
+                }
+            )
+            store.update_report(
+                report_id,
+                {
+                    "status": "cancelled",
+                    "current_stage": "Research plan cancelled by user",
+                    "active_nodes": [],
+                    "approval_decision": decision,
+                    "agent_events": events[-40:],
+                    "updated_at": now,
+                },
+            )
+            logger.info(
+                "User cancelled research plan at HITL gate",
+                report_id=report_id,
+                user_id=user_id,
+            )
+            return jsonify({"report_id": report_id, "status": "cancelled"}), 200
+
+        # Approved: normalize optional user-edited subtopics
+        existing_plan = (
+            dict(existing.get("pending_plan"))
+            if isinstance(existing.get("pending_plan"), dict)
+            else {}
+        )
+        raw_subtopics = body.get("subtopics")
+        edited = bool(notes)
+        final_subtopics: list[dict[str, Any]]
+        if raw_subtopics is not None:
+            if not isinstance(raw_subtopics, list) or len(raw_subtopics) == 0:
+                return jsonify({"error": "Field 'subtopics' must be a non-empty list"}), 400
+            final_subtopics = []
+            for idx, item in enumerate(raw_subtopics[:6]):
+                if not isinstance(item, dict) or not str(item.get("title") or "").strip():
+                    return (
+                        jsonify({"error": f"Subtopic at index {idx} must have a non-empty 'title'"}),
+                        400,
+                    )
+                sub_title = redactor.redact_text(str(item["title"]).strip()).text
+                sub_id = str(item.get("id") or f"sub_{idx + 1}").strip() or f"sub_{idx + 1}"
+                raw_qs = item.get("research_questions")
+                questions = (
+                    [
+                        redactor.redact_text(str(q).strip()).text
+                        for q in raw_qs
+                        if isinstance(q, str) and q.strip()
+                    ]
+                    if isinstance(raw_qs, list)
+                    else []
+                )
+                raw_metrics = item.get("key_metrics_to_find")
+                metrics = (
+                    [str(m).strip() for m in raw_metrics if isinstance(m, str) and m.strip()]
+                    if isinstance(raw_metrics, list)
+                    else []
+                )
+                final_subtopics.append(
+                    {
+                        "id": sub_id,
+                        "title": sub_title,
+                        "research_questions": questions,
+                        "suggested_visual_type": str(item.get("suggested_visual_type") or "bar"),
+                        "key_metrics_to_find": metrics,
+                    }
+                )
+            edited = True
+        else:
+            final_subtopics = list(existing_plan.get("subtopics") or [])
+
+        updated_plan = {
+            **existing_plan,
+            "subtopics": final_subtopics,
+        }
+        decision = {
+            "approved": True,
+            "notes": notes or None,
+            "edited": edited,
+            "decided_at": now,
+        }
+        interrupt_id = str(
+            existing.get("hitl_interrupt_id") or f"approve_plan_{report_id}"
+        )
+        events.append(
+            {
+                "id": f"evt_hitl_{uuid.uuid4().hex[:8]}",
+                "timestamp": now,
+                "from_agent": "human_reviewer",
+                "to_agent": "plan_approval_gate",
+                "node_id": "plan_approval_gate",
+                "kind": "approval",
+                "label": "Research Plan Approved by User",
+                "detail": (
+                    f"Approved {len(final_subtopics)} sub-topics"
+                    + (f" with steering notes: {notes[:120]}" if notes else "")
+                ),
+                "status": "completed",
+            }
+        )
+
+        trace_id, span_id = current_trace_ids()
+        traceparent = format_traceparent(trace_id, span_id)
+        session_id = str(existing.get("session_id") or f"sess-{uuid.uuid4().hex[:16]}").replace("_", "-").lower()
+        target_version = int(existing.get("pending_version") or existing.get("current_version") or 1)
+
+        store.update_report(
+            report_id,
+            {
+                "status": "researching",
+                "progress_pct": max(28, int(existing.get("progress_pct") or 26)),
+                "current_stage": "Plan approved — launching parallel sub-agents...",
+                "pending_plan": updated_plan,
+                "approval_decision": decision,
+                "agent_events": events[-40:],
+                "trace_id": trace_id,
+                "error": None,
+                "updated_at": now,
+            },
+        )
+
+        resume_payload = {
+            "approved": True,
+            "subtopics": final_subtopics,
+            "notes": notes,
+            "pending_plan": updated_plan,
+        }
+        worker_payload = {
+            "report_id": report_id,
+            "user_id": user_id,
+            "session_id": session_id,
+            "topic": existing.get("topic", ""),
+            "depth": existing.get("depth", "standard"),
+            "focus_areas": existing.get("focus_areas") or [],
+            "require_plan_approval": True,
+            "mode": "resume",
+            "interrupt_id": interrupt_id,
+            "resume_payload": resume_payload,
+            "amendment_instruction": existing.get("amendment_instruction"),
+            "target_version": target_version,
+        }
+        try:
+            store.enqueue_worker_task(worker_payload, traceparent)
+        except Exception as exc:
+            logger.error(
+                "Failed to enqueue HITL resume worker task",
+                report_id=report_id,
+                interrupt_id=interrupt_id,
+                error=str(exc),
+            )
+            store.update_report(
+                report_id,
+                {
+                    "status": "failed",
+                    "active_nodes": [],
+                    "error": f"Failed to dispatch resumed research job: {exc}",
+                    "updated_at": utc_now_iso(),
+                },
+            )
+            return jsonify({"error": "Failed to resume research job", "detail": str(exc)}), 502
+
+        logger.info(
+            "Approved HITL research plan and resumed worker",
+            report_id=report_id,
+            interrupt_id=interrupt_id,
+            subtopics_count=len(final_subtopics),
+            edited=edited,
+        )
+        return (
+            jsonify(
+                {
+                    "report_id": report_id,
+                    "status": "researching",
+                    "resumed": True,
                     "trace_id": trace_id,
                 }
             ),
@@ -328,7 +589,7 @@ def create_app(
         if existing is None:
             return jsonify({"error": f"Report '{report_id}' not found"}), 404
 
-        if existing.get("status") in {"queued", "running"}:
+        if existing.get("status") in {"queued", "running", "researching", "awaiting_approval"}:
             return (
                 jsonify({"error": "Report is currently running; wait for completion before amending"}),
                 409,
@@ -372,6 +633,9 @@ def create_app(
                 "active_nodes": [],
                 "review_iteration": 0,
                 "agent_events": [],
+                "hitl_interrupt_id": None,
+                "pending_plan": None,
+                "approval_decision": None,
                 "pending_version": target_version,
                 "amendment_instruction": instruction,
                 "trace_id": trace_id,
@@ -479,6 +743,10 @@ def create_app(
         doc["review_iteration"] = int(raw_rev_iter)
         raw_events = doc.get("agent_events")
         doc["agent_events"] = list(raw_events)[-40:] if isinstance(raw_events, list) else []
+        doc.setdefault("require_plan_approval", False)
+        doc.setdefault("hitl_interrupt_id", None)
+        doc.setdefault("pending_plan", None)
+        doc.setdefault("approval_decision", None)
         return jsonify(doc), 200
 
     # ------------------------------------------------------------------
@@ -564,12 +832,19 @@ def create_app(
     def get_memory() -> tuple[Response, int]:
         user_id = str(request.args.get("user_id") or "default-researcher").strip() or "default-researcher"
         source, memories = store.get_memories(user_id)
+        engine = redactor.active_engine
         return (
             jsonify(
                 {
                     "user_id": user_id,
                     "source": source,
                     "memories": memories,
+                    "pii_redacted": True,
+                    "dlp_engine": engine,
+                    "pii_redaction": {
+                        "enabled": True,
+                        "engine": engine,
+                    },
                 }
             ),
             200,

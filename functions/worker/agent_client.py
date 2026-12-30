@@ -71,6 +71,7 @@ def _normalize_stream_query_event(raw_event: dict[str, Any]) -> dict[str, Any] |
         "stage",
         "subtopic_update",
         "agent_event",
+        "awaiting_approval",
         "completed",
         "error",
     }:
@@ -95,6 +96,7 @@ def _normalize_stream_query_event(raw_event: dict[str, Any]) -> dict[str, Any] |
                                 "stage",
                                 "subtopic_update",
                                 "agent_event",
+                                "awaiting_approval",
                                 "error",
                             }:
                                 return embedded

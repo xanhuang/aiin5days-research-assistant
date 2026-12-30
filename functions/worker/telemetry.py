@@ -18,6 +18,11 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
+try:
+    from .pii_redactor import PiiRedactor
+except ImportError:
+    from pii_redactor import PiiRedactor  # type: ignore[no-redef]
+
 _TRACING_INITIALIZED = False
 _TRACING_LOCK = threading.Lock()
 
@@ -121,21 +126,35 @@ def format_traceparent(trace_id: str, span_id: str | None = None) -> str:
     return f"00-{trace_id.lower()[:32].zfill(32)}-{sid.lower()[:16].zfill(16)}-01"
 
 
-def sanitize_error_message(exc: Exception | str, max_len: int = 500) -> str:
-    """Strip potential bearer tokens or credentials from error strings before saving."""
+def sanitize_error_message(
+    exc: Exception | str,
+    max_len: int = 500,
+    *,
+    redactor: PiiRedactor | None = None,
+) -> str:
+    """Strip potential bearer tokens, API keys, and PII from error strings before saving."""
     text = str(exc)
-    text = re.sub(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", "Bearer [REDACTED]", text)
-    text = re.sub(r"ya29\.[A-Za-z0-9\-._]+", "[REDACTED_TOKEN]", text)
+    active_redactor = redactor or PiiRedactor(enable_cloud_dlp=False)
+    text = active_redactor.redact_text(text).text
+    text = re.sub(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", "[REDACTED_AUTH_TOKEN]", text)
+    text = re.sub(r"ya29\.[A-Za-z0-9\-._]+", "[REDACTED_AUTH_TOKEN]", text)
     text = text.strip() or "Unexpected research worker error"
     return text[:max_len]
 
 
 class StructuredLogger:
-    """Cloud Logging compatible JSON logger for research-worker."""
+    """Cloud Logging compatible JSON logger with active PII redaction for research-worker."""
 
-    def __init__(self, service: str, project_id: str) -> None:
+    def __init__(
+        self,
+        service: str,
+        project_id: str,
+        *,
+        redactor: PiiRedactor | None = None,
+    ) -> None:
         self.service = service
         self.project_id = project_id
+        self._redactor = redactor or PiiRedactor(project_id=project_id, enable_cloud_dlp=False)
         self._logger = logging.getLogger(service)
         if not self._logger.handlers:
             handler = logging.StreamHandler(sys.stdout)
@@ -156,15 +175,24 @@ class StructuredLogger:
         active_trace, active_span = current_trace_ids()
         tid = trace_id or active_trace
         sid = span_id or active_span
+        msg_res = self._redactor.redact_text(str(message))
+        raw_payload = {k: v for k, v in payload.items() if v is not None}
+        clean_payload, redacted_cnt, _, _ = self._redactor.redact_structure(raw_payload)
+        if not isinstance(clean_payload, dict):
+            clean_payload = {}
+        total_redacted = msg_res.redacted_count + redacted_cnt
+        if total_redacted > 0:
+            clean_payload["pii_redacted_count"] = total_redacted
+
         record: dict[str, Any] = {
             "severity": severity.upper(),
-            "message": message,
+            "message": msg_res.text,
             "service": self.service,
             "timestamp": utc_now_iso(),
             "logging.googleapis.com/trace": f"projects/{self.project_id}/traces/{tid}",
             "logging.googleapis.com/spanId": sid,
             "logging.googleapis.com/trace_sampled": True,
-            **{k: v for k, v in payload.items() if v is not None},
+            **clean_payload,
         }
         try:
             self._logger.info(json.dumps(record, default=str))

@@ -17,6 +17,7 @@ locals {
     CLOUD_TASKS_QUEUE           = google_cloud_tasks_queue.research_jobs.name
     WORKER_INVOKER_SA           = google_service_account.worker_invoker_sa.email
     ENABLE_CLOUD_TRACE          = "true"
+    ENABLE_CLOUD_DLP            = "true"
   }
 }
 

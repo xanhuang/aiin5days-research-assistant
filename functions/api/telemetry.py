@@ -19,6 +19,11 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.trace import NonRecordingSpan, SpanContext, TraceFlags
 
+try:
+    from .pii_redactor import PiiRedactor
+except ImportError:
+    from pii_redactor import PiiRedactor  # type: ignore[no-redef]
+
 _TRACING_INITIALIZED = False
 _TRACING_LOCK = threading.Lock()
 
@@ -147,11 +152,18 @@ def clear_local_logs() -> None:
 
 
 class StructuredLogger:
-    """Emits Cloud Logging-compatible structured JSON logs and records them locally."""
+    """Emits Cloud Logging-compatible structured JSON logs with active PII scrubbing."""
 
-    def __init__(self, service: str, project_id: str) -> None:
+    def __init__(
+        self,
+        service: str,
+        project_id: str,
+        *,
+        redactor: PiiRedactor | None = None,
+    ) -> None:
         self.service = service
         self.project_id = project_id
+        self._redactor = redactor or PiiRedactor(project_id=project_id, enable_cloud_dlp=False)
         self._logger = logging.getLogger(service)
         if not self._logger.handlers:
             handler = logging.StreamHandler(sys.stdout)
@@ -175,10 +187,18 @@ class StructuredLogger:
         sid = span_id or active_span
         timestamp = utc_now_iso()
 
-        json_payload: dict[str, Any] = {k: v for k, v in payload.items() if v is not None}
+        msg_res = self._redactor.redact_text(str(message))
+        raw_payload: dict[str, Any] = {k: v for k, v in payload.items() if v is not None}
+        json_payload, payload_redacted, _, _ = self._redactor.redact_structure(raw_payload)
+        if not isinstance(json_payload, dict):
+            json_payload = {}
+        total_redacted = msg_res.redacted_count + payload_redacted
+        if total_redacted > 0:
+            json_payload["pii_redacted_count"] = total_redacted
+
         record: dict[str, Any] = {
             "severity": sev,
-            "message": message,
+            "message": msg_res.text,
             "service": self.service,
             "timestamp": timestamp,
             "logging.googleapis.com/trace": f"projects/{self.project_id}/traces/{tid}",
@@ -198,7 +218,7 @@ class StructuredLogger:
             "severity": sev,
             "service": self.service,
             "trace_id": tid,
-            "message": message,
+            "message": msg_res.text,
             "json_payload": json_payload,
         }
         record_local_log(entry)

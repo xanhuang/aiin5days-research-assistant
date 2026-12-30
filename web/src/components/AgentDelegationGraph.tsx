@@ -1,7 +1,7 @@
 import React from 'react';
 import type { PipelineStage, ResearchReportRecord, SubTopicProgress } from '@/types/research';
 
-export type NodeVisualStatus = 'idle' | 'running' | 'completed' | 'failed';
+export type NodeVisualStatus = 'idle' | 'running' | 'completed' | 'failed' | 'awaiting';
 
 export interface AgentNodeDescriptor {
   id: string;
@@ -29,6 +29,8 @@ export interface DerivedGraphState {
   reviseTraversed: boolean;
   approveActive: boolean;
   approveCompleted: boolean;
+  approvalBadge: string | undefined;
+  approvalSubtitle: string;
   activeCount: number;
   descriptors: Record<string, AgentNodeDescriptor>;
   primaryActiveNodeId: string;
@@ -83,6 +85,7 @@ function wrapTwoLines(text: string, maxCharsPerLine: number): [string, string] {
 export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGraphState {
   const stages = record.stages ?? [];
   const subtopics = record.subtopics ?? [];
+  const pendingSubs = record.pending_plan?.subtopics ?? [];
   const activeSet = new Set<string>(record.active_nodes ?? []);
   const events = record.agent_events ?? [];
 
@@ -111,11 +114,16 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
   const stageHint = (record.current_stage || '').toLowerCase();
   const isCompletedAll = record.status === 'completed';
   const isFailedRun = record.status === 'failed';
+  const isCancelledRun = record.status === 'cancelled';
+  const isAwaitingApproval =
+    record.status === 'awaiting_approval' || activeSet.has('plan_approval_gate');
   const hasExplicitActive = activeSet.size > 0;
 
   // Resolve top-tier planning nodes
   const planDone =
     isCompletedAll ||
+    isAwaitingApproval ||
+    isCancelledRun ||
     planSt === 'completed' ||
     resSt === 'running' ||
     resSt === 'completed' ||
@@ -165,9 +173,18 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
       : completedEventNodes.has('planner')
         ? 'completed'
         : 'idle';
-  } else if (planSt === 'running' || record.status === 'queued' || record.status === 'running') {
-    // Smart fallback based on progress percentage & stage hint
-    if (pct <= 8 || stageHint.includes('queue') || stageHint.includes('prepar') || stageHint.includes('load')) {
+  } else if (
+    planSt === 'running' ||
+    record.status === 'queued' ||
+    record.status === 'running' ||
+    record.status === 'researching'
+  ) {
+    if (
+      pct <= 8 ||
+      stageHint.includes('queue') ||
+      stageHint.includes('prepar') ||
+      stageHint.includes('load')
+    ) {
       contextLoader = 'running';
     } else if (pct <= 16 || stageHint.includes('prelim') || stageHint.includes('memory')) {
       contextLoader = 'completed';
@@ -181,20 +198,77 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     }
   }
 
-  // Override with explicit active_nodes if still running
   if (activeSet.has('context_loader')) contextLoader = 'running';
   if (activeSet.has('prelim_researcher')) prelimResearcher = 'running';
   if (activeSet.has('memory_recaller')) memoryRecaller = 'running';
   if (activeSet.has('planner')) planner = 'running';
 
-  // Resolve parallel subtopic nodes (up to 5 real subtopics, or 3 ghost placeholders)
-  const subtopicNodes =
+  // Resolve HITL Plan Approval Gate node
+  const researchStarted =
+    isCompletedAll ||
+    resSt === 'running' ||
+    resSt === 'completed' ||
+    consSt === 'running' ||
+    consSt === 'completed' ||
+    revSt === 'running' ||
+    revSt === 'completed' ||
+    pubSt === 'running' ||
+    pubSt === 'completed' ||
+    record.status === 'researching';
+
+  let planApprovalGate: NodeVisualStatus = 'idle';
+  let approvalBadge: string | undefined = undefined;
+  let approvalSubtitle = 'Human-in-the-Loop Gate';
+
+  if (isAwaitingApproval) {
+    planApprovalGate = 'awaiting';
+    approvalBadge = 'AWAITING HUMAN';
+    approvalSubtitle = 'ADK RequestInput Pause';
+  } else if (isCancelledRun || record.approval_decision?.approved === false) {
+    planApprovalGate = 'failed';
+    approvalBadge = 'CANCELLED';
+    approvalSubtitle = 'Stopped by User';
+  } else if (
+    record.approval_decision?.approved === true ||
+    completedEventNodes.has('plan_approval_gate') ||
+    researchStarted
+  ) {
+    planApprovalGate = 'completed';
+    if (record.require_plan_approval === false && !record.approval_decision) {
+      approvalBadge = 'AUTO-RUN';
+      approvalSubtitle = 'Gate Bypassed';
+    } else if (record.approval_decision?.edited) {
+      approvalBadge = 'EDITED';
+      approvalSubtitle = 'Confirmed with Edits';
+    } else {
+      approvalBadge = 'APPROVED';
+      approvalSubtitle = 'Human Confirmed';
+    }
+  }
+
+  // Resolve parallel subtopic nodes (prefer active subtopics[], then pending_plan.subtopics[], else 3 ghosts)
+  const effectiveSubtopics: SubTopicProgress[] =
     subtopics.length > 0
-      ? subtopics.slice(0, 5).map((sub, idx) => ({
+      ? subtopics
+      : pendingSubs.map((ps) => ({
+          id: ps.id,
+          title: ps.title,
+          status: 'pending' as const,
+          queries: ps.research_questions,
+          sources_found: 0,
+        }));
+
+  const subtopicNodes =
+    effectiveSubtopics.length > 0
+      ? effectiveSubtopics.slice(0, 5).map((sub, idx) => ({
           nodeId: `subtopic:${sub.id}`,
           index: idx,
           subtopic: sub,
-          status: isCompletedAll ? ('completed' as NodeVisualStatus) : mapSubtopicStatus(sub, activeSet),
+          status: isCompletedAll
+            ? ('completed' as NodeVisualStatus)
+            : isAwaitingApproval || isCancelledRun
+              ? ('idle' as NodeVisualStatus)
+              : mapSubtopicStatus(sub, activeSet),
           isGhost: false,
         }))
       : [0, 1, 2].map((idx) => ({
@@ -217,10 +291,9 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     revSt === 'running' ||
     revSt === 'completed' ||
     pubSt === 'running' ||
-    pubSt === 'completed'
+    pubSt === 'completed' ||
+    resSt === 'completed'
   ) {
-    collectFindings = 'completed';
-  } else if (resSt === 'completed') {
     collectFindings = 'completed';
   }
 
@@ -243,7 +316,7 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     consolidator = 'running';
   }
 
-  // Reviewer & Refiner (conditional loop)
+  // Reviewer & Refiner
   const reviewIter = record.review_iteration || 0;
   const refinerExplicit =
     activeSet.has('refiner') || stageHint.includes('refin') || stageHint.includes('follow-up');
@@ -260,7 +333,12 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     reviewer = 'running';
   } else if (revSt === 'failed') {
     reviewer = 'failed';
-  } else if (isCompletedAll || revSt === 'completed' || pubSt === 'running' || pubSt === 'completed') {
+  } else if (
+    isCompletedAll ||
+    revSt === 'completed' ||
+    pubSt === 'running' ||
+    pubSt === 'completed'
+  ) {
     reviewer = 'completed';
   } else if (revSt === 'running' && !refinerExplicit) {
     reviewer = 'running';
@@ -288,13 +366,13 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     publisher = 'running';
   }
 
-  // If overall run failed and no node marked failed yet, flag the latest active/non-idle stage node
   if (isFailedRun) {
     const allStatuses = [
       contextLoader,
       prelimResearcher,
       memoryRecaller,
       planner,
+      planApprovalGate,
       collectFindings,
       consolidator,
       reviewer,
@@ -316,6 +394,7 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     prelim_researcher: prelimResearcher,
     memory_recaller: memoryRecaller,
     planner,
+    plan_approval_gate: planApprovalGate,
     collect_findings: collectFindings,
     consolidator,
     reviewer,
@@ -332,19 +411,19 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
   const approveCompleted = publisher === 'completed';
 
   const activeIds = Object.entries(nodes)
-    .filter(([, st]) => st === 'running')
+    .filter(([, st]) => st === 'running' || st === 'awaiting')
     .map(([id]) => id);
 
-  // Build interactive node descriptors
+  // Interactive node descriptors
   const descriptors: Record<string, AgentNodeDescriptor> = {
     context_loader: {
       id: 'context_loader',
       label: 'Context Loader',
       role: 'ADK v2 @node • Entrypoint',
       status: contextLoader,
-      badges: ['ADK v2 Graph', 'Vertex Sessions'],
+      badges: ['ADK v2 Graph', 'Vertex Sessions', 'Cloud DLP'],
       description:
-        'Parses research depth, focus areas, and amendment context; initializes session state and live progress tracking.',
+        'Parses research depth, focus areas, and HITL settings; initializes session state and active PII scrubbing.',
       durationMs: null,
     },
     prelim_researcher: {
@@ -362,10 +441,10 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
       label: 'Memory Bank Recaller',
       role: 'Long-Term Memory Node',
       status: memoryRecaller,
-      badges: ['Vertex Memory Bank', 'PreloadMemoryTool'],
+      badges: ['Vertex Memory Bank', 'PreloadMemoryTool', 'DLP Scrubbed'],
       description:
         record.recalled_memories.length > 0
-          ? `Recalled ${record.recalled_memories.length} long-term researcher preference${record.recalled_memories.length === 1 ? '' : 's'} to personalize structure and depth.`
+          ? `Recalled ${record.recalled_memories.length} PII-scrubbed researcher preference${record.recalled_memories.length === 1 ? '' : 's'} to personalize structure and depth.`
           : 'Queries Vertex AI Memory Bank for prior researcher formatting and domain preferences.',
       durationMs: null,
     },
@@ -376,10 +455,32 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
       status: planner,
       badges: ['gemini-helium', 'ResearchPlan Schema'],
       description:
-        subtopics.length > 0
-          ? `Decomposed the research topic into ${subtopics.length} non-overlapping parallel sub-agent workstreams.`
+        effectiveSubtopics.length > 0
+          ? `Decomposed the topic into ${effectiveSubtopics.length} non-overlapping parallel sub-agent tracks.`
           : 'Synthesizes preliminary evidence and memory context into 3–5 parallel sub-topic tracks.',
       durationMs: getStageDuration(stages, 'planning'),
+    },
+    plan_approval_gate: {
+      id: 'plan_approval_gate',
+      label: 'Plan Approval Gate (HITL)',
+      role: 'ADK v2 Resumable RequestInput Gate',
+      status: planApprovalGate,
+      badges: ['ResumabilityConfig', 'RequestInput', 'HITL'],
+      description:
+        planApprovalGate === 'awaiting'
+          ? 'Paused awaiting human review of the planned sub-topics. Approve or customize tracks on the left to launch parallel sub-agents.'
+          : planApprovalGate === 'completed'
+            ? record.approval_decision?.notes
+              ? `Approved with user steering notes: “${record.approval_decision.notes}”`
+              : record.approval_decision?.edited
+                ? 'Researcher customized the planned tracks and approved parallel execution.'
+                : record.require_plan_approval === false
+                  ? 'Auto-run mode enabled; bypassed interactive pause and dispatched sub-agents immediately.'
+                  : 'Research plan confirmed by researcher; parallel sub-agents launched.'
+            : planApprovalGate === 'failed'
+              ? 'Research run was cancelled by the researcher at the confirmation gate.'
+              : 'Pauses after planning so the researcher can inspect, edit, or approve sub-topic tracks before web search fan-out.',
+      durationMs: null,
     },
     collect_findings: {
       id: 'collect_findings',
@@ -407,10 +508,7 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
       label: 'Holistic Reviewer',
       role: 'Quality Gate LlmAgent',
       status: reviewer,
-      badges: [
-        'gemini-helium',
-        reviewIter > 0 ? `Pass ${reviewIter}` : 'ReviewDecision',
-      ],
+      badges: ['gemini-helium', reviewIter > 0 ? `Pass ${reviewIter}` : 'ReviewDecision'],
       description:
         'Evaluates factual grounding, quantitative chart coverage, citation density, and balance; routes to Refiner or approves for Publishing.',
       durationMs: getStageDuration(stages, 'reviewing'),
@@ -430,9 +528,9 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
       label: 'Publisher & PDF Generator',
       role: 'Editorial Publishing @node',
       status: publisher,
-      badges: ['WeasyPrint PDF', 'GCS + Firestore', 'Memory Save'],
+      badges: ['WeasyPrint PDF', 'GCS + Firestore', 'DLP Memory Save'],
       description:
-        'Renders inline SVG charts into an editorial PDF, uploads to Cloud Storage, versions Firestore state, and persists session memories.',
+        'Renders inline SVG charts into an editorial PDF, uploads to Cloud Storage, versions Firestore state, and persists DLP-scrubbed memories.',
       durationMs: getStageDuration(stages, 'publishing'),
     },
   };
@@ -446,7 +544,7 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
         status: 'idle',
         badges: ['parallel_worker=True', 'google_search'],
         description:
-          'Awaiting dynamic delegation from Planner / Orchestrator. Up to 5 sub-agents execute grounded searches concurrently.',
+          'Awaiting planner decomposition and human approval before parallel grounded web search starts.',
         isGhost: true,
       };
     } else if (sn.subtopic) {
@@ -456,14 +554,16 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
         label: sub.title,
         role: `Parallel Sub-Agent ${sn.index + 1} • ParallelWorker`,
         status: sn.status,
-        badges: ['gemini-helium', 'google_search', 'RetryConfig(3)'],
+        badges: ['gemini-helium', 'google_search', 'Guided Recovery'],
         description:
           sub.summary ||
           (sn.status === 'completed'
             ? `Verified findings with ${sub.sources_found} grounded sources submitted to JoinNode.`
             : sn.status === 'running'
               ? 'Actively running grounded web searches and extracting structured quantitative data.'
-              : 'Queued for parallel sub-agent execution.'),
+              : isAwaitingApproval
+                ? 'Staged and ready to launch as soon as you approve the research plan.'
+                : 'Queued for parallel sub-agent execution.'),
         queries: sub.queries,
         sourcesCount: sub.sources_found,
         durationMs: sub.duration_ms,
@@ -471,9 +571,10 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     }
   });
 
-  const primaryActiveNodeId =
-    activeIds[0] ||
-    (isCompletedAll ? 'publisher' : subtopicNodes.find((s) => !s.isGhost)?.nodeId || 'planner');
+  const primaryActiveNodeId = isAwaitingApproval
+    ? 'plan_approval_gate'
+    : activeIds[0] ||
+      (isCompletedAll ? 'publisher' : subtopicNodes.find((s) => !s.isGhost)?.nodeId || 'planner');
 
   return {
     nodes,
@@ -482,6 +583,8 @@ export function deriveAgentGraphState(record: ResearchReportRecord): DerivedGrap
     reviseTraversed,
     approveActive,
     approveCompleted,
+    approvalBadge,
+    approvalSubtitle,
     activeCount: activeIds.length,
     descriptors,
     primaryActiveNodeId,
@@ -496,7 +599,21 @@ interface AgentDelegationGraphProps {
   recalledMemoryCount: number;
 }
 
-function getNodePalette(status: NodeVisualStatus, accent: 'blue' | 'violet' | 'amber' | 'teal' = 'blue') {
+function getNodePalette(
+  status: NodeVisualStatus,
+  accent: 'blue' | 'violet' | 'amber' | 'indigo' = 'blue',
+) {
+  if (status === 'awaiting') {
+    return {
+      fill: '#EEF2FF',
+      stroke: '#4F46E5',
+      ring: '#F59E0B',
+      title: '#312E81',
+      sub: '#B45309',
+      dot: '#F59E0B',
+      strokeWidth: 1.9,
+    };
+  }
   if (status === 'running') {
     if (accent === 'amber') {
       return {
@@ -517,6 +634,17 @@ function getNodePalette(status: NodeVisualStatus, accent: 'blue' | 'violet' | 'a
         title: '#4C1D95',
         sub: '#6D28D9',
         dot: '#7C3AED',
+        strokeWidth: 1.75,
+      };
+    }
+    if (accent === 'indigo') {
+      return {
+        fill: '#EEF2FF',
+        stroke: '#4F46E5',
+        ring: '#6366F1',
+        title: '#312E81',
+        sub: '#4338CA',
+        dot: '#4F46E5',
         strokeWidth: 1.75,
       };
     }
@@ -574,8 +702,9 @@ interface StandardNodeProps {
   status: NodeVisualStatus;
   selected: boolean;
   onSelect: (id: string) => void;
-  accent?: 'blue' | 'violet' | 'amber' | 'teal';
+  accent?: 'blue' | 'violet' | 'amber' | 'indigo';
   badge?: string;
+  dashedWhenIdle?: boolean;
 }
 
 const StandardNode: React.FC<StandardNodeProps> = ({
@@ -591,9 +720,11 @@ const StandardNode: React.FC<StandardNodeProps> = ({
   onSelect,
   accent = 'blue',
   badge,
+  dashedWhenIdle = false,
 }) => {
   const p = getNodePalette(status, accent);
   const isRunning = status === 'running';
+  const isAwaiting = status === 'awaiting';
   const isDone = status === 'completed';
   const isFailed = status === 'failed';
 
@@ -611,7 +742,7 @@ const StandardNode: React.FC<StandardNodeProps> = ({
       }}
       className="cursor-pointer group focus:outline-none"
     >
-      {isRunning && (
+      {(isRunning || isAwaiting) && (
         <rect
           x={x - 2}
           y={y - 2}
@@ -647,7 +778,8 @@ const StandardNode: React.FC<StandardNodeProps> = ({
         fill={p.fill}
         stroke={p.stroke}
         strokeWidth={p.strokeWidth}
-        filter={isRunning || isDone ? 'url(#nodeShadow)' : undefined}
+        strokeDasharray={dashedWhenIdle && status === 'idle' ? '4 3' : undefined}
+        filter={isRunning || isAwaiting || isDone ? 'url(#nodeShadow)' : undefined}
       />
 
       {/* Status Dot / Checkmark */}
@@ -673,6 +805,12 @@ const StandardNode: React.FC<StandardNodeProps> = ({
             strokeLinecap="round"
           />
         </g>
+      ) : isAwaiting ? (
+        <g transform={`translate(${x + 12}, ${y + h / 2 - 6.5})`}>
+          <circle cx={6.5} cy={6.5} r={6.5} fill="#F59E0B" />
+          <rect x={4.3} y={3.8} width={1.6} height={5.4} rx={0.6} fill="#FFFFFF" />
+          <rect x={7.1} y={3.8} width={1.6} height={5.4} rx={0.6} fill="#FFFFFF" />
+        </g>
       ) : (
         <circle
           cx={x + 18.5}
@@ -686,7 +824,7 @@ const StandardNode: React.FC<StandardNodeProps> = ({
       {/* Title & Subtitle */}
       <text
         x={x + 32}
-        y={y + (h > 42 ? 20 : 16)}
+        y={y + (h > 42 ? 20 : 17)}
         fill={p.title}
         fontSize={11.5}
         fontWeight={700}
@@ -696,9 +834,9 @@ const StandardNode: React.FC<StandardNodeProps> = ({
       </text>
       <text
         x={x + 32}
-        y={y + (h > 42 ? 35 : 30)}
+        y={y + (h > 42 ? 35 : 31)}
         fill={p.sub}
-        fontSize={9.5}
+        fontSize={9.2}
         fontWeight={500}
         fontFamily="JetBrains Mono, monospace"
       >
@@ -708,21 +846,34 @@ const StandardNode: React.FC<StandardNodeProps> = ({
       {/* Optional compact right-side badge */}
       {badge &&
         (() => {
-          const badgeW = Math.max(38, Math.round(badge.length * 5.6 + 12));
+          const badgeW = Math.max(38, Math.round(badge.length * 5.4 + 12));
+          const badgeFill = isAwaiting
+            ? '#FEF3C7'
+            : isRunning
+              ? '#DBEAFE'
+              : isDone
+                ? '#D1FAE5'
+                : isFailed
+                  ? '#FFE4E6'
+                  : '#F1F5F9';
+          const badgeText = isAwaiting
+            ? '#B45309'
+            : isRunning
+              ? '#1D4ED8'
+              : isDone
+                ? '#047857'
+                : isFailed
+                  ? '#BE123C'
+                  : '#64748B';
           return (
-            <g transform={`translate(${x + w - badgeW - 7}, ${y + 7})`}>
-              <rect
-                width={badgeW}
-                height={16}
-                rx={8}
-                fill={isRunning ? '#DBEAFE' : isDone ? '#D1FAE5' : '#F1F5F9'}
-              />
+            <g transform={`translate(${x + w - badgeW - 7}, ${y + (h > 42 ? 7 : 12)})`}>
+              <rect width={badgeW} height={16} rx={8} fill={badgeFill} />
               <text
                 x={badgeW / 2}
                 y={11}
                 textAnchor="middle"
-                fill={isRunning ? '#1D4ED8' : isDone ? '#047857' : '#64748B'}
-                fontSize={8.5}
+                fill={badgeText}
+                fontSize={8.2}
                 fontWeight={700}
                 fontFamily="JetBrains Mono, monospace"
               >
@@ -742,8 +893,16 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
   reviewIteration,
   recalledMemoryCount,
 }) => {
-  const { nodes, subtopicNodes, reviseActive, reviseTraversed, approveActive, approveCompleted } =
-    graphState;
+  const {
+    nodes,
+    subtopicNodes,
+    reviseActive,
+    reviseTraversed,
+    approveActive,
+    approveCompleted,
+    approvalBadge,
+    approvalSubtitle,
+  } = graphState;
 
   const subCount = subtopicNodes.length;
   const subGap = subCount >= 5 ? 7 : 10;
@@ -752,7 +911,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
   const subCardW = Math.min(134, Math.floor((availWidth - subGap * (subCount - 1)) / subCount));
   const totalSubRowW = subCardW * subCount + subGap * (subCount - 1);
   const subStartX = Math.round((460 - totalSubRowW) / 2);
-  const subY = 262;
+  const subY = 318;
   const subH = 78;
 
   const subCenters = subtopicNodes.map((_, idx) => ({
@@ -762,6 +921,8 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
 
   const anySubRunning = subtopicNodes.some((s) => s.status === 'running');
   const anySubDone = subtopicNodes.some((s) => s.status === 'completed');
+  const gatePaused = nodes.plan_approval_gate === 'awaiting';
+  const gateDone = nodes.plan_approval_gate === 'completed';
 
   const edgeStroke = (active: boolean, completed: boolean, amber = false) => {
     if (active) return amber ? '#D97706' : '#2563EB';
@@ -772,10 +933,10 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
   return (
     <div className="w-full select-none">
       <svg
-        viewBox="0 0 460 582"
+        viewBox="0 0 460 634"
         className="w-full h-auto block"
         role="img"
-        aria-label="Live ADK v2 Multi-Agent Delegation Graph"
+        aria-label="Live ADK v2 Multi-Agent Delegation Graph with Human-in-the-Loop Plan Approval Gate"
       >
         <defs>
           <filter id="nodeShadow" x="-10%" y="-10%" width="120%" height="130%">
@@ -828,8 +989,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           </marker>
         </defs>
 
-        {/* Subtle Architectural Background Grid Dots */}
-        <rect x="0" y="0" width="460" height="582" fill="#FFFFFF" />
+        <rect x="0" y="0" width="460" height="634" fill="#FFFFFF" />
 
         {/* === EDGES: Context Loader -> Prelim Search + Memory Bank === */}
         {(() => {
@@ -897,19 +1057,35 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           );
         })()}
 
-        {/* === EDGES: Dynamic Delegation Fan-Out (Planner -> Sub-Topic Researchers) === */}
+        {/* === EDGE: Planner -> Plan Approval (HITL Gate) === */}
+        <path
+          d="M 230 212 L 230 234"
+          fill="none"
+          stroke={gatePaused ? '#D97706' : edgeStroke(false, gateDone || nodes.planner === 'completed')}
+          strokeWidth={gatePaused ? 2 : 1.35}
+          className={gatePaused ? 'animate-dash-flow' : undefined}
+          markerEnd={
+            gatePaused
+              ? 'url(#arrow-amber)'
+              : gateDone || nodes.planner === 'completed'
+                ? 'url(#arrow-done)'
+                : 'url(#arrow-idle)'
+          }
+        />
+
+        {/* === EDGES: Dynamic Delegation Fan-Out (Plan Approval Gate -> Sub-Topic Researchers) === */}
         <g fill="none">
           {subtopicNodes.map((sn, idx) => {
             const { cx } = subCenters[idx];
-            const isAct = sn.status === 'running' || (nodes.planner === 'running' && !sn.isGhost);
+            const isAct = sn.status === 'running';
             const isDone = sn.status === 'completed';
             return (
               <path
                 key={`fanout-${sn.nodeId}`}
-                d={`M 230 214 C 230 242, ${cx} 234, ${cx} ${subY - 2}`}
+                d={`M 230 276 C 230 300, ${cx} 292, ${cx} ${subY - 2}`}
                 stroke={edgeStroke(isAct, isDone)}
                 strokeWidth={isAct ? 2 : 1.3}
-                strokeDasharray={sn.isGhost ? '4 4' : undefined}
+                strokeDasharray={sn.isGhost || gatePaused ? '4 4' : undefined}
                 className={isAct ? 'animate-dash-flow' : undefined}
                 markerEnd={
                   isAct ? 'url(#arrow-active)' : isDone ? 'url(#arrow-done)' : 'url(#arrow-idle)'
@@ -920,27 +1096,53 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
         </g>
 
         {/* Delegation Pill Label */}
-        <g transform="translate(154, 229)">
+        <g transform="translate(150, 289)">
           <rect
-            width={152}
+            width={160}
             height={17}
             rx={8.5}
-            fill={anySubRunning ? '#EFF6FF' : anySubDone ? '#ECFDF5' : '#F8FAFC'}
-            stroke={anySubRunning ? '#BFDBFE' : anySubDone ? '#A7F3D0' : '#E2E8F0'}
+            fill={
+              gatePaused
+                ? '#FEF3C7'
+                : anySubRunning
+                  ? '#EFF6FF'
+                  : anySubDone
+                    ? '#ECFDF5'
+                    : '#F8FAFC'
+            }
+            stroke={
+              gatePaused
+                ? '#FCD34D'
+                : anySubRunning
+                  ? '#BFDBFE'
+                  : anySubDone
+                    ? '#A7F3D0'
+                    : '#E2E8F0'
+            }
             strokeWidth={1}
           />
           <text
-            x={76}
+            x={80}
             y={11.5}
             textAnchor="middle"
-            fill={anySubRunning ? '#1D4ED8' : anySubDone ? '#047857' : '#64748B'}
-            fontSize={8.5}
+            fill={
+              gatePaused
+                ? '#B45309'
+                : anySubRunning
+                  ? '#1D4ED8'
+                  : anySubDone
+                    ? '#047857'
+                    : '#64748B'
+            }
+            fontSize={8.2}
             fontWeight={700}
             fontFamily="JetBrains Mono, monospace"
           >
-            {subtopicNodes[0]?.isGhost
-              ? 'PARALLEL DELEGATION'
-              : `DELEGATE × ${subCount} SUB-AGENTS`}
+            {gatePaused
+              ? `STAGED × ${subCount} SUB-AGENTS`
+              : subtopicNodes[0]?.isGhost
+                ? 'PARALLEL DELEGATION'
+                : `DELEGATE × ${subCount} SUB-AGENTS`}
           </text>
         </g>
 
@@ -955,10 +1157,10 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
             return (
               <path
                 key={`fanin-${sn.nodeId}`}
-                d={`M ${cx} ${subY + subH} C ${cx} 358, 230 352, 230 370`}
+                d={`M ${cx} ${subY + subH} C ${cx} 414, 230 408, 230 426`}
                 stroke={edgeStroke(isAct, isDone)}
                 strokeWidth={isAct ? 2 : 1.25}
-                strokeDasharray={sn.isGhost ? '4 4' : undefined}
+                strokeDasharray={sn.isGhost || gatePaused ? '4 4' : undefined}
                 className={isAct ? 'animate-dash-flow' : undefined}
                 markerEnd={
                   isAct ? 'url(#arrow-active)' : isDone ? 'url(#arrow-done)' : 'url(#arrow-idle)'
@@ -974,7 +1176,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           const done = nodes.consolidator === 'completed';
           return (
             <path
-              d="M 230 402 C 230 416, 115 412, 115 428"
+              d="M 230 458 C 230 472, 115 468, 115 482"
               fill="none"
               stroke={edgeStroke(act, done)}
               strokeWidth={act ? 2 : 1.35}
@@ -984,13 +1186,13 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           );
         })()}
 
-        {/* === EDGE: Consolidator -> Holistic Reviewer === */}
+        {/* === EDGE: Consolidator -> Holistic Review === */}
         {(() => {
           const act = nodes.reviewer === 'running';
           const done = nodes.reviewer === 'completed';
           return (
             <path
-              d="M 210 454 L 248 454"
+              d="M 210 508 L 248 508"
               fill="none"
               stroke={edgeStroke(act, done)}
               strokeWidth={act ? 2 : 1.4}
@@ -1003,16 +1205,15 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
         {/* === CONDITIONAL EDGE: Reviewer --(revise)--> Refiner --(loop)--> Consolidator === */}
         <g fill="none">
           <path
-            d="M 302 478 C 302 510, 245 538, 212 540"
+            d="M 302 532 C 302 564, 245 592, 212 594"
             stroke={edgeStroke(reviseActive, reviseTraversed, true)}
             strokeWidth={reviseActive ? 2.1 : 1.35}
             strokeDasharray={reviseActive ? undefined : '4 3'}
             className={reviseActive ? 'animate-dash-flow' : undefined}
             markerEnd={reviseActive || reviseTraversed ? 'url(#arrow-amber)' : 'url(#arrow-idle)'}
           />
-          {/* Return edge: Refiner -> Consolidator */}
           <path
-            d="M 115 516 L 115 480"
+            d="M 115 570 L 115 534"
             stroke={edgeStroke(reviseActive, reviseTraversed, true)}
             strokeWidth={reviseActive ? 2.1 : 1.35}
             strokeDasharray={reviseActive ? undefined : '4 3'}
@@ -1021,8 +1222,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           />
         </g>
 
-        {/* Revise Label Pill */}
-        <g transform="translate(230, 495)">
+        <g transform="translate(230, 549)">
           <rect
             width={48}
             height={16}
@@ -1046,7 +1246,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
 
         {/* === CONDITIONAL EDGE: Reviewer --(approve)--> Publisher === */}
         <path
-          d="M 358 478 L 358 514"
+          d="M 358 532 L 358 568"
           fill="none"
           stroke={edgeStroke(approveActive, approveCompleted)}
           strokeWidth={approveActive ? 2.1 : 1.4}
@@ -1055,7 +1255,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
             approveActive ? 'url(#arrow-active)' : approveCompleted ? 'url(#arrow-done)' : 'url(#arrow-idle)'
           }
         />
-        <g transform="translate(366, 489)">
+        <g transform="translate(366, 543)">
           <rect
             width={52}
             height={16}
@@ -1078,7 +1278,6 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
         </g>
 
         {/* === NODES === */}
-        {/* Tier 1: Context Loader */}
         <StandardNode
           id="context_loader"
           x={140}
@@ -1092,7 +1291,6 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           onSelect={onSelectNode}
         />
 
-        {/* Tier 2: Prelim Search & Memory Bank */}
         <StandardNode
           id="prelim_researcher"
           x={20}
@@ -1120,13 +1318,12 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           badge={recalledMemoryCount > 0 ? `${recalledMemoryCount} mem` : undefined}
         />
 
-        {/* Tier 3: Planner / Orchestrator */}
         <StandardNode
           id="planner"
           x={95}
           y={164}
           w={270}
-          h={50}
+          h={48}
           title="Planner / Orchestrator"
           subtitle="ADK v2 • Gemini 4 Helium"
           status={nodes.planner}
@@ -1135,7 +1332,24 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           badge={subtopicNodes[0]?.isGhost ? undefined : `${subCount} tracks`}
         />
 
-        {/* Tier 4: Dynamic Parallel Sub-Topic Researcher Nodes */}
+        {/* HITL Plan Approval Gate Node */}
+        <StandardNode
+          id="plan_approval_gate"
+          x={82}
+          y={236}
+          w={296}
+          h={40}
+          title="Plan Approval (HITL)"
+          subtitle={approvalSubtitle}
+          status={nodes.plan_approval_gate}
+          selected={selectedNodeId === 'plan_approval_gate'}
+          onSelect={onSelectNode}
+          accent="indigo"
+          badge={approvalBadge}
+          dashedWhenIdle
+        />
+
+        {/* Dynamic Parallel Sub-Topic Researcher Nodes */}
         {subtopicNodes.map((sn, idx) => {
           const { x } = subCenters[idx];
           const p = getNodePalette(sn.status);
@@ -1145,7 +1359,9 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           const isSelected = selectedNodeId === sn.nodeId;
 
           const maxChars = subCount >= 5 ? 11 : subCount === 4 ? 14 : 18;
-          const rawLabel = sn.isGhost ? `Sub-Agent ${idx + 1}` : sn.subtopic?.title || `Sub-Agent ${idx + 1}`;
+          const rawLabel = sn.isGhost
+            ? `Sub-Agent ${idx + 1}`
+            : sn.subtopic?.title || `Sub-Agent ${idx + 1}`;
           const [line1, line2] = wrapTwoLines(rawLabel, maxChars);
           const srcCount = sn.subtopic?.sources_found ?? 0;
 
@@ -1200,11 +1416,10 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
                 fill={sn.isGhost ? '#F8FAFC' : p.fill}
                 stroke={sn.isGhost ? '#CBD5E1' : p.stroke}
                 strokeWidth={sn.isGhost ? 1.15 : p.strokeWidth}
-                strokeDasharray={sn.isGhost ? '4 3' : undefined}
+                strokeDasharray={sn.isGhost || gatePaused ? '4 3' : undefined}
                 filter={isRunning || isDone ? 'url(#nodeShadow)' : undefined}
               />
 
-              {/* Top Row inside Sub-Agent Card: Status icon + Index */}
               {isDone ? (
                 <g transform={`translate(${x + 7}, ${subY + 8})`}>
                   <circle cx={5.5} cy={5.5} r={5.5} fill="#10B981" />
@@ -1224,7 +1439,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
                   cx={x + 12.5}
                   cy={subY + 13.5}
                   r={3.8}
-                  fill={isRunning ? '#2563EB' : '#CBD5E1'}
+                  fill={isRunning ? '#2563EB' : gatePaused ? '#F59E0B' : '#CBD5E1'}
                 />
               )}
 
@@ -1239,7 +1454,6 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
                 {`A${idx + 1}`}
               </text>
 
-              {/* Wrapped 2-line Sub-Topic Title */}
               <text
                 x={x + 8}
                 y={subY + 34}
@@ -1263,7 +1477,6 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
                 </text>
               ) : null}
 
-              {/* Bottom Pill: Grounded Sources / Status */}
               <g transform={`translate(${x + 7}, ${subY + subH - 21})`}>
                 <rect
                   width={subCardW - 14}
@@ -1272,11 +1485,13 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
                   fill={
                     sn.isGhost
                       ? '#F1F5F9'
-                      : isRunning
-                        ? '#DBEAFE'
-                        : isDone
-                          ? '#D1FAE5'
-                          : '#F1F5F9'
+                      : gatePaused
+                        ? '#FEF3C7'
+                        : isRunning
+                          ? '#DBEAFE'
+                          : isDone
+                            ? '#D1FAE5'
+                            : '#F1F5F9'
                   }
                 />
                 <text
@@ -1286,11 +1501,13 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
                   fill={
                     sn.isGhost
                       ? '#94A3B8'
-                      : isRunning
-                        ? '#1D4ED8'
-                        : isDone
-                          ? '#047857'
-                          : '#64748B'
+                      : gatePaused
+                        ? '#B45309'
+                        : isRunning
+                          ? '#1D4ED8'
+                          : isDone
+                            ? '#047857'
+                            : '#64748B'
                   }
                   fontSize={8.2}
                   fontWeight={700}
@@ -1298,20 +1515,22 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
                 >
                   {sn.isGhost
                     ? 'waiting'
-                    : srcCount > 0
-                      ? `${srcCount} src`
-                      : isRunning
-                        ? 'searching'
-                        : isDone
-                          ? 'verified'
-                          : 'queued'}
+                    : gatePaused
+                      ? 'staged'
+                      : srcCount > 0
+                        ? `${srcCount} src`
+                        : isRunning
+                          ? 'searching'
+                          : isDone
+                            ? 'verified'
+                            : 'queued'}
                 </text>
               </g>
             </g>
           );
         })}
 
-        {/* Tier 5: JoinNode • Collect Findings */}
+        {/* JoinNode • Collect Findings */}
         {(() => {
           const p = getNodePalette(nodes.collect_findings);
           const isRunning = nodes.collect_findings === 'running';
@@ -1334,7 +1553,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
               {isSelected && (
                 <rect
                   x={127}
-                  y={369}
+                  y={425}
                   width={206}
                   height={36}
                   rx={18}
@@ -1346,7 +1565,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
               )}
               <rect
                 x={130}
-                y={372}
+                y={428}
                 width={200}
                 height={30}
                 rx={15}
@@ -1356,13 +1575,13 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
               />
               <circle
                 cx={146}
-                cy={387}
+                cy={443}
                 r={4}
                 fill={isRunning ? '#2563EB' : isDone ? '#10B981' : '#CBD5E1'}
               />
               <text
                 x={236}
-                y={390.5}
+                y={446.5}
                 textAnchor="middle"
                 fill={p.title}
                 fontSize={10.5}
@@ -1375,11 +1594,11 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           );
         })()}
 
-        {/* Tier 6: Consolidator & Holistic Reviewer */}
+        {/* Consolidator & Holistic Review */}
         <StandardNode
           id="consolidator"
           x={20}
-          y={430}
+          y={484}
           w={190}
           h={48}
           title="Consolidator"
@@ -1391,7 +1610,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
         <StandardNode
           id="reviewer"
           x={250}
-          y={430}
+          y={484}
           w={190}
           h={48}
           title="Holistic Review"
@@ -1402,11 +1621,11 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
           badge={reviewIteration > 0 ? `Pass ${reviewIteration}` : undefined}
         />
 
-        {/* Tier 7: Refiner (Conditional Loop) & Publisher */}
+        {/* Refiner & Publisher */}
         <StandardNode
           id="refiner"
           x={20}
-          y={516}
+          y={570}
           w={190}
           h={48}
           title="Refiner (Search)"
@@ -1419,7 +1638,7 @@ export const AgentDelegationGraph: React.FC<AgentDelegationGraphProps> = ({
         <StandardNode
           id="publisher"
           x={250}
-          y={516}
+          y={570}
           w={190}
           h={48}
           title="Publisher & PDF"

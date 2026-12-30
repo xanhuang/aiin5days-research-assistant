@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  Ban,
   Brain,
   Check,
   Clock,
@@ -9,14 +10,22 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  UserCheck,
 } from 'lucide-react';
-import type { PipelineStage, ResearchReportRecord } from '@/types/research';
+import type {
+  ApprovePlanRequest,
+  PipelineStage,
+  ResearchReportRecord,
+} from '@/types/research';
 import { cn, formatDurationMs } from '@/utils/format';
 import { AgentDelegationPanel } from './AgentDelegationPanel';
+import { PlanApprovalCard } from './PlanApprovalCard';
 
 interface LiveProgressViewProps {
   record: ResearchReportRecord;
   sidebarOpen: boolean;
+  approvingPlan: boolean;
+  onApprovePlan: (payload: ApprovePlanRequest) => Promise<void>;
   onRetry: (record: ResearchReportRecord) => void;
   onBackToHome: () => void;
 }
@@ -52,6 +61,8 @@ const CANONICAL_STAGES: { id: string; label: string; shortLabel: string; descrip
 export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
   record,
   sidebarOpen,
+  approvingPlan,
+  onApprovePlan,
   onRetry,
   onBackToHome,
 }) => {
@@ -70,7 +81,14 @@ export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
     };
     tick();
 
-    if (record.status === 'failed' || record.status === 'completed') return;
+    if (
+      record.status === 'failed' ||
+      record.status === 'completed' ||
+      record.status === 'cancelled' ||
+      record.status === 'awaiting_approval'
+    ) {
+      return;
+    }
     const interval = window.setInterval(tick, 1000);
     return () => window.clearInterval(interval);
   }, [record.created_at, record.updated_at, record.amendment_instruction, record.status]);
@@ -95,6 +113,8 @@ export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
 
   const pct = Math.min(100, Math.max(0, Math.round(record.progress_pct || 0)));
   const isFailed = record.status === 'failed';
+  const isCancelled = record.status === 'cancelled';
+  const isAwaitingApproval = record.status === 'awaiting_approval';
   const totalSourcesSoFar = record.subtopics.reduce((acc, s) => acc + (s.sources_found || 0), 0);
   const completedSubtopics = record.subtopics.filter((s) => s.status === 'completed').length;
 
@@ -126,6 +146,16 @@ export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
                       <AlertCircle className="w-3.5 h-3.5" />
                       Run Interrupted
+                    </span>
+                  ) : isCancelled ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                      <Ban className="w-3.5 h-3.5" />
+                      Cancelled
+                    </span>
+                  ) : isAwaitingApproval ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200/90">
+                      <UserCheck className="w-3.5 h-3.5" />
+                      Awaiting Plan Approval
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-semibold bg-blue-50 text-[#1A73E8] border border-blue-200/80">
@@ -199,11 +229,17 @@ export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
                 <div
                   className={cn(
                     'h-full rounded-full transition-all duration-700 ease-out relative overflow-hidden',
-                    isFailed ? 'bg-amber-500' : 'bg-gradient-to-r from-[#1A73E8] to-[#2563EB]',
+                    isFailed
+                      ? 'bg-amber-500'
+                      : isCancelled
+                        ? 'bg-slate-400'
+                        : isAwaitingApproval
+                          ? 'bg-gradient-to-r from-indigo-500 to-amber-500'
+                          : 'bg-gradient-to-r from-[#1A73E8] to-[#2563EB]',
                   )}
                   style={{ width: `${Math.max(pct, 4)}%` }}
                 >
-                  {!isFailed && pct < 100 && (
+                  {!isFailed && !isCancelled && !isAwaitingApproval && pct < 100 && (
                     <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/35 to-transparent animate-shimmer" />
                   )}
                 </div>
@@ -316,7 +352,51 @@ export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Cancelled State Card */}
+            {isCancelled && (
+              <div className="mt-5 p-4.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <Ban className="w-5 h-5 text-slate-500 shrink-0 mt-0.5" />
+                  <div>
+                    <h3 className="text-[13.5px] font-semibold text-slate-900">
+                      Research plan was cancelled
+                    </h3>
+                    <p className="text-[12.5px] text-slate-600 mt-1 leading-relaxed">
+                      {record.approval_decision?.notes ||
+                        'Execution stopped at the Human-in-the-Loop confirmation gate before sub-agents were dispatched.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={onBackToHome}
+                    className="px-3 py-1.5 rounded-lg text-[12.5px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 cursor-pointer"
+                  >
+                    New Search
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRetry(record)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12.5px] font-medium bg-[#1A73E8] text-white hover:bg-[#1557B0] shadow-xs cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Re-run Topic
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
+
+          {/* Human-in-the-Loop Research Plan Confirmation Card */}
+          {isAwaitingApproval && (
+            <PlanApprovalCard
+              record={record}
+              submitting={approvingPlan}
+              onApprovePlan={onApprovePlan}
+            />
+          )}
 
           {/* Recalled Memory Bank Chips */}
           {record.recalled_memories && record.recalled_memories.length > 0 && (
@@ -339,8 +419,9 @@ export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
             </div>
           )}
 
-          {/* Parallel Sub-Topic Researcher Grid */}
-          <div>
+          {/* Parallel Sub-Topic Researcher Grid (shown once running/approved/completed) */}
+          {!isAwaitingApproval && (
+            <div>
             <div className="flex items-center justify-between mb-3 px-0.5">
               <div>
                 <h2 className="font-display text-[15px] font-semibold text-slate-900">
@@ -475,7 +556,8 @@ export const LiveProgressView: React.FC<LiveProgressViewProps> = ({
                 })}
               </div>
             )}
-          </div>
+            </div>
+          )}
         </div>
 
         {/* RIGHT COLUMN: Sticky Live Agent Delegation Visualizer */}

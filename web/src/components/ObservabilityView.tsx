@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Repeat,
   Search,
+  ShieldCheck,
   Terminal,
 } from 'lucide-react';
 import {
@@ -59,12 +60,20 @@ const SERVICES = [
 
 interface ObservabilityViewProps {
   projectId?: string;
+  dlpEnabled?: boolean;
+  dlpEngine?: string;
 }
 
-export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId }) => {
+export const ObservabilityView: React.FC<ObservabilityViewProps> = ({
+  projectId,
+  dlpEnabled,
+  dlpEngine,
+}) => {
   const [windowHours, setWindowHours] = useState<TimeWindow>(24);
   const [autoRefresh, setAutoRefresh] = useState<boolean>(false);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loadingMetrics, setLoadingMetrics] = useState<boolean>(true);
+  const [loadingTraces, setLoadingTraces] = useState<boolean>(true);
+  const [loadingLogs, setLoadingLogs] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
 
   const [metrics, setMetrics] = useState<ObservabilityMetrics | null>(null);
@@ -75,51 +84,91 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId 
   const [loadingTraceDetail, setLoadingTraceDetail] = useState<boolean>(false);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logsDlpEngine, setLogsDlpEngine] = useState<string | undefined>(undefined);
   const [severityFilter, setSeverityFilter] = useState<string>('ALL');
   const [serviceFilter, setServiceFilter] = useState<string>('ALL');
   const [logSearch, setLogSearch] = useState<string>('');
   const [expandedLogIds, setExpandedLogIds] = useState<Set<string>>(new Set());
 
-  const fetchOverview = useCallback(async () => {
-    setError(null);
+  const loading = loadingMetrics || loadingTraces || loadingLogs;
+
+  const fetchMetrics = useCallback(async () => {
+    setLoadingMetrics(true);
     try {
-      const [metricsRes, tracesRes, logsRes] = await Promise.all([
-        apiClient.getMetrics(windowHours),
-        apiClient.getTraces(25),
-        apiClient.getLogs({
-          severity: severityFilter,
-          service: serviceFilter,
-          q: logSearch.trim() || undefined,
-          limit: 100,
-        }),
-      ]);
-
+      const metricsRes = await apiClient.getMetrics(windowHours);
       setMetrics(metricsRes);
-      setTraces(tracesRes.traces);
-      setTracesConsoleUrl(tracesRes.console_base_url || metricsRes.console_base_url);
-      setLogs(logsRes.logs);
+      if (metricsRes.console_base_url) {
+        setTracesConsoleUrl((prev) => prev || metricsRes.console_base_url);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load metrics');
+    } finally {
+      setLoadingMetrics(false);
+    }
+  }, [windowHours]);
 
+  const fetchTraces = useCallback(async () => {
+    setLoadingTraces(true);
+    try {
+      const tracesRes = await apiClient.getTraces(25);
+      setTraces(tracesRes.traces);
+      if (tracesRes.console_base_url) {
+        setTracesConsoleUrl(tracesRes.console_base_url);
+      }
       setSelectedTraceId((prev) => {
         if (prev && tracesRes.traces.some((t) => t.trace_id === prev)) return prev;
         const withSpans = tracesRes.traces.find((t) => (t.span_count ?? 0) > 0);
         return withSpans?.trace_id ?? tracesRes.traces[0]?.trace_id ?? null;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load observability telemetry');
+      setError(err instanceof Error ? err.message : 'Failed to load distributed traces');
     } finally {
-      setLoading(false);
+      setLoadingTraces(false);
     }
-  }, [windowHours, severityFilter, serviceFilter, logSearch]);
+  }, []);
+
+  const fetchLogs = useCallback(async () => {
+    setLoadingLogs(true);
+    try {
+      const logsRes = await apiClient.getLogs({
+        severity: severityFilter,
+        service: serviceFilter,
+        q: logSearch.trim() || undefined,
+        limit: 100,
+      });
+      setLogs(logsRes.logs);
+      setLogsDlpEngine(logsRes.dlp_engine);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load cloud logs');
+    } finally {
+      setLoadingLogs(false);
+    }
+  }, [severityFilter, serviceFilter, logSearch]);
+
+  const fetchOverview = useCallback(() => {
+    setError(null);
+    void fetchMetrics();
+    void fetchTraces();
+    void fetchLogs();
+  }, [fetchMetrics, fetchTraces, fetchLogs]);
 
   useEffect(() => {
-    setLoading(true);
-    void fetchOverview();
-  }, [fetchOverview]);
+    void fetchMetrics();
+  }, [fetchMetrics]);
+
+  useEffect(() => {
+    void fetchTraces();
+  }, [fetchTraces]);
+
+  useEffect(() => {
+    void fetchLogs();
+  }, [fetchLogs]);
 
   useEffect(() => {
     if (!autoRefresh) return;
     const id = window.setInterval(() => {
-      void fetchOverview();
+      fetchOverview();
     }, 10000);
     return () => window.clearInterval(id);
   }, [autoRefresh, fetchOverview]);
@@ -174,10 +223,22 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId 
       {/* Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-teal-500" />
-            <span className="text-[11.5px] font-semibold uppercase tracking-wider text-teal-700">
-              Cloud Trace • Cloud Logging • Cloud Monitoring
+          <div className="flex items-center flex-wrap gap-2">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-teal-500" />
+              <span className="text-[11.5px] font-semibold uppercase tracking-wider text-teal-700">
+                Cloud Trace • Cloud Logging • Cloud Monitoring
+              </span>
+            </span>
+            <span
+              title="Active PII inspection & redaction across structured logs, trace attributes, and Memory Bank via Google Cloud DLP (with deterministic fallback)"
+              className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200/90"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+              <span>
+                Cloud DLP PII Protection
+                {dlpEnabled === false ? ' (Local Guard)' : ' Active'}
+              </span>
             </span>
           </div>
           <h1 className="font-display text-2xl sm:text-[28px] font-bold text-slate-950 mt-1">
@@ -411,6 +472,11 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId 
                   />
                 </AreaChart>
               </ResponsiveContainer>
+            ) : loadingMetrics && !metrics ? (
+              <div className="h-full flex items-center justify-center gap-2 text-[13px] text-slate-400">
+                <Loader2 className="w-4 h-4 text-[#1A73E8] animate-spin" />
+                <span>Loading latency metrics...</span>
+              </div>
             ) : (
               <div className="h-full flex items-center justify-center text-[13px] text-slate-400">
                 No latency timeseries points in this window yet.
@@ -484,6 +550,11 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId 
                   />
                 </BarChart>
               </ResponsiveContainer>
+            ) : loadingMetrics && !metrics ? (
+              <div className="h-full flex items-center justify-center gap-2 text-[13px] text-slate-400">
+                <Loader2 className="w-4 h-4 text-violet-600 animate-spin" />
+                <span>Loading token consumption...</span>
+              </div>
             ) : (
               <div className="h-full flex items-center justify-center text-[13px] text-slate-400">
                 No token consumption data in this window yet.
@@ -512,15 +583,23 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId 
               </p>
             </div>
           </div>
-          <span className="text-[12px] font-mono text-slate-500 tabular-nums">
-            {traces.length} recent {traces.length === 1 ? 'trace' : 'traces'}
+          <span className="inline-flex items-center gap-1.5 text-[12px] font-mono text-slate-500 tabular-nums">
+            {loadingTraces && <Loader2 className="w-3.5 h-3.5 text-[#1A73E8] animate-spin" />}
+            <span>
+              {traces.length} recent {traces.length === 1 ? 'trace' : 'traces'}
+            </span>
           </span>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-[340px_1fr] min-h-[420px]">
           {/* Trace List Pane */}
           <div className="border-b lg:border-b-0 lg:border-r border-slate-200/80 max-h-[560px] overflow-y-auto divide-y divide-slate-100 bg-slate-50/40">
-            {traces.length === 0 ? (
+            {loadingTraces && traces.length === 0 ? (
+              <div className="p-8 flex flex-col items-center justify-center gap-2 text-[13px] text-slate-400">
+                <Loader2 className="w-4 h-4 text-[#1A73E8] animate-spin" />
+                <span>Loading Cloud Trace spans...</span>
+              </div>
+            ) : traces.length === 0 ? (
               <div className="p-8 text-center text-[13px] text-slate-400">
                 No traces captured yet. Run a research query to generate live OpenTelemetry spans.
               </div>
@@ -618,9 +697,23 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId 
                 </p>
               </div>
             </div>
-            <span className="text-[12px] font-mono text-slate-500 tabular-nums">
-              {logs.length} entries
-            </span>
+            <div className="flex items-center gap-2.5">
+              <span
+                title="All log messages and JSON payloads are actively scrubbed for emails, phone numbers, SSNs, cards, IPs, and API keys"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/80"
+              >
+                <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                <span>
+                  {logsDlpEngine === 'cloud_dlp' || dlpEngine === 'cloud_dlp'
+                    ? 'Cloud DLP Scrubbed'
+                    : 'DLP PII Redacted'}
+                </span>
+              </span>
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-mono text-slate-500 tabular-nums">
+                {loadingLogs && <Loader2 className="w-3.5 h-3.5 text-[#1A73E8] animate-spin" />}
+                <span>{logs.length} entries</span>
+              </span>
+            </div>
           </div>
 
           {/* Log Filters */}
@@ -677,7 +770,12 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ projectId 
 
         {/* Log Stream Rows */}
         <div className="max-h-[440px] overflow-y-auto divide-y divide-slate-100 font-mono text-[12px]">
-          {logs.length === 0 ? (
+          {loadingLogs && logs.length === 0 ? (
+            <div className="p-10 flex items-center justify-center gap-2 font-sans text-[13px] text-slate-400">
+              <Loader2 className="w-4 h-4 text-[#1A73E8] animate-spin" />
+              <span>Loading DLP-scrubbed Cloud Logs...</span>
+            </div>
+          ) : logs.length === 0 ? (
             <div className="p-10 text-center font-sans text-[13px] text-slate-400">
               No logs matching current filters.
             </div>

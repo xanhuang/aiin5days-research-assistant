@@ -10,6 +10,7 @@ locals {
     "roles/aiplatform.sessionUser",
     "roles/aiplatform.memoryUser",
     "roles/datastore.user",
+    "roles/dlp.user",
     "roles/storage.objectAdmin",
     "roles/cloudtrace.agent",
     "roles/logging.logWriter",
@@ -20,6 +21,7 @@ locals {
 
   api_fn_sa_roles = [
     "roles/datastore.user",
+    "roles/dlp.user",
     "roles/storage.objectAdmin",
     "roles/iam.serviceAccountTokenCreator",
     "roles/cloudtasks.enqueuer",
@@ -39,6 +41,7 @@ locals {
     "roles/aiplatform.sessionUser",
     "roles/aiplatform.memoryUser",
     "roles/datastore.user",
+    "roles/dlp.user",
     "roles/storage.objectAdmin",
     "roles/cloudtrace.agent",
     "roles/logging.logWriter",

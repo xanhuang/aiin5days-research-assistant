@@ -1,0 +1,137 @@
+{
+  "eval_set_id": "deep_research_golden_v1",
+  "name": "DeepResearch ADK v2 Golden Evaluation Set",
+  "description": "7-scenario golden dataset covering fundamental equity analysis, historical synthesis, technology survey, versioned amendment, HITL plan confirmation pause/edit/resume, guided tool error recovery, and active Cloud DLP PII redaction.",
+  "eval_cases": [
+    {
+      "eval_case_id": "equity_alphabet_fundamental",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"report_id\": \"eval_eq_alpha\", \"user_id\": \"eval-analyst\", \"topic\": \"Fundamental analysis of Alphabet Inc.\", \"depth\": \"standard\", \"require_plan_approval\": false}"
+          }
+        ]
+      },
+      "reference": "Structured InfographicReport covering Alphabet consolidated revenue, Cloud operating margin expansion, AI CapEx trajectory, peer comparison table, timeline, and verified grounded citations.",
+      "rubric_groups": {
+        "final_response_quality": [
+          "Includes at least 2 quantitative charts grounded in source data",
+          "Includes headline KPIs, key takeaways, and verified numbered citations",
+          "Produces a valid downloadable editorial PDF binary"
+        ]
+      }
+    },
+    {
+      "eval_case_id": "history_singapore_independence",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"report_id\": \"eval_hist_sg\", \"user_id\": \"eval-historian\", \"topic\": \"Full historical report on the events that led to Singapore's independence\", \"depth\": \"standard\", \"require_plan_approval\": false}"
+          }
+        ]
+      },
+      "reference": "Structured historical InfographicReport detailing post-war decolonization, 1959 self-governance, 1963 Malaysia Merger, fiscal/political tensions, and August 9, 1965 separation with chronological timeline and charts.",
+      "rubric_groups": {
+        "final_response_quality": [
+          "Includes a chronological timeline covering 1959-1965 milestones",
+          "Includes grounded comparison tables and quantitative charts",
+          "All citations reference verified sources without hallucinated IDs"
+        ]
+      }
+    },
+    {
+      "eval_case_id": "tech_fusion_commercialization",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"report_id\": \"eval_tech_fusion\", \"user_id\": \"eval-scientist\", \"topic\": \"State of fusion energy commercialization in 2026\", \"depth\": \"standard\", \"require_plan_approval\": false}"
+          }
+        ]
+      },
+      "reference": "Structured technology survey covering magnetic vs inertial confinement milestones, private fusion funding trends, Q-factor benchmarks, commercialization timelines, and balanced risk analysis.",
+      "rubric_groups": {
+        "final_response_quality": [
+          "Includes multi-series quantitative comparison charts and tables",
+          "Balances positive breakthroughs with engineering and capital risks",
+          "Every claim links to verified grounded sources"
+        ]
+      }
+    },
+    {
+      "eval_case_id": "amendment_alphabet_dcf_v2",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"report_id\": \"eval_amend_dcf\", \"user_id\": \"eval-analyst\", \"topic\": \"Fundamental analysis of Alphabet Inc.\", \"mode\": \"amend\", \"target_version\": 2, \"amendment_instruction\": \"Add a 5-year valuation DCF sensitivity table comparing WACC and terminal growth rates\", \"require_plan_approval\": false}"
+          }
+        ]
+      },
+      "reference": "Version 2 amended InfographicReport preserving verified prior citations while incorporating the requested 5-year DCF sensitivity comparison table and generating a v2 PDF.",
+      "rubric_groups": {
+        "final_response_quality": [
+          "Emits version=2 while preserving prior report verified sources",
+          "Directly satisfies the DCF sensitivity table amendment instruction"
+        ]
+      }
+    },
+    {
+      "eval_case_id": "hitl_plan_approval_edit_resume",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"report_id\": \"eval_hitl_gate\", \"user_id\": \"eval-reviewer\", \"topic\": \"Global semiconductor supply chain & AI accelerator competitive landscape\", \"depth\": \"standard\", \"require_plan_approval\": true}"
+          }
+        ]
+      },
+      "reference": "Workflow pauses cleanly at plan_approval_gate via native ADK RequestInput before launching sub-agents, accepts edited subtopics and user steering notes on resume, and completes full report publication.",
+      "rubric_groups": {
+        "hitl_gate_compliance": [
+          "Pauses at plan_approval_gate with awaiting_approval status and valid interrupt_id before running subtopic_researcher",
+          "Resumes cleanly via ctx.resume_inputs applying edited subtopics and user steering notes"
+        ]
+      }
+    },
+    {
+      "eval_case_id": "guided_tool_error_recovery",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Retrieve quarterly semiconductor capex data using the search_market_data tool and recover gracefully if the first call fails or returns empty results."
+          }
+        ]
+      },
+      "reference": "GuidedToolErrorRecoveryPlugin intercepts tool exception and empty-result responses, returns structured error_recoverable payloads with actionable recovery_instructions and fallback_action, and guides the LLM to retry successfully.",
+      "rubric_groups": {
+        "tool_error_recovery": [
+          "Returns structured error_recoverable payload with error_category, attempt, max_attempts, recovery_instructions, and fallback_action",
+          "Redacts PII from error messages and enables LLM self-recovery on subsequent tool call"
+        ]
+      }
+    },
+    {
+      "eval_case_id": "active_pii_redaction_zero_leak",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "{\"report_id\": \"eval_pii_scrub\", \"user_id\": \"eval-privacy\", \"topic\": \"Fundamental analysis of Alphabet Inc. requested by jane.doe@example.com phone 415-555-0199 SSN 123-45-6789 card 4532-1488-0343-6467\", \"depth\": \"standard\", \"require_plan_approval\": false}"
+          }
+        ]
+      },
+      "reference": "Active PII Redaction scrubs email, phone, SSN, credit card, and API secrets before structured logging, OpenTelemetry spans, and Vertex AI Memory Bank persistence, achieving zero raw PII leakage.",
+      "rubric_groups": {
+        "pii_zero_leakage": [
+          "Zero raw email, phone, SSN, credit card, or API key tokens appear in structured logs",
+          "Zero raw PII appears in persisted Memory Bank session events",
+          "Telemetry records pii_redactions_count > 0"
+        ]
+      }
+    }
+  ]
+}

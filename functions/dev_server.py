@@ -104,6 +104,58 @@ def _make_subtopics_for_topic(topic: str, mode: str, amendment: str | None) -> l
     ]
 
 
+def _build_pending_plan(topic: str, depth: str, subtopics: list[dict[str, Any]]) -> dict[str, Any]:
+    visual_types = ["bar", "timeline", "line", "table"]
+    plan_subtopics = []
+    for idx, st in enumerate(subtopics):
+        plan_subtopics.append(
+            {
+                "id": st["id"],
+                "title": st["title"],
+                "research_questions": [
+                    f"What empirical evidence and metrics anchor {st['title']}?",
+                    f"How have leading benchmarks evolved for {topic.strip()[:50]}?",
+                ],
+                "suggested_visual_type": visual_types[idx % len(visual_types)],
+                "key_metrics_to_find": [
+                    "YoY growth rate (%)",
+                    "Market share & benchmark delta",
+                ],
+            }
+        )
+    return {
+        "title_idea": f"Deep Research Report: {topic.strip()[:80]}",
+        "research_angle": (
+            f"Multi-angle {depth} synthesis examining quantitative drivers, historical inflection points, "
+            f"competitive positioning, and strategic risks for {topic.strip()[:100]}."
+        ),
+        "category": "Deep Research",
+        "subtopics": plan_subtopics,
+    }
+
+
+def _subtopics_from_plan(plan_subtopics: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for idx, st in enumerate(plan_subtopics):
+        title = str(st.get("title") or f"Sub-Topic {idx + 1}").strip()
+        qs = [str(q) for q in (st.get("research_questions") or []) if str(q).strip()]
+        if not qs:
+            qs = [f"{title[:48]} latest metrics", f"{title[:48]} benchmarks"]
+        converted.append(
+            {
+                "id": str(st.get("id") or f"sub_{idx + 1}"),
+                "title": title,
+                "status": "pending",
+                "queries": qs[:3],
+                "sources_count": 0,
+                "sources_found": 0,
+                "summary": "",
+                "duration_ms": 0,
+            }
+        )
+    return converted
+
+
 class _LocalWorkerStoreAdapter:
     """Adapts LocalResearchStore to the WorkerStore protocol for live local ADK runs."""
 
@@ -202,6 +254,8 @@ class LocalInProcessWorker:
         mode = payload.get("mode", "new")
         amendment = payload.get("amendment_instruction")
         target_version = int(payload.get("target_version", 1))
+        require_plan_approval = bool(payload.get("require_plan_approval", mode == "new"))
+        resume_payload = payload.get("resume_payload") if isinstance(payload.get("resume_payload"), dict) else None
         trace_id, _ = parse_trace_headers({"traceparent": traceparent})
         tid = trace_id or "a" * 32
         started_mono = time.monotonic()
@@ -212,10 +266,17 @@ class LocalInProcessWorker:
             _, memories = self.store.get_memories(user_id)
             recalled = [m["fact"] for m in memories[:3]]
 
-            stages = initial_stages()
-            subtopics = _make_subtopics_for_topic(topic, mode, amendment)
-            agent_events: list[dict[str, Any]] = []
-            evt_seq = 0
+            stages = (
+                copy.deepcopy(existing.get("stages"))
+                if mode == "resume" and isinstance(existing.get("stages"), list) and len(existing["stages"]) == 5
+                else initial_stages()
+            )
+            agent_events: list[dict[str, Any]] = (
+                copy.deepcopy(existing.get("agent_events") or [])
+                if mode == "resume"
+                else []
+            )
+            evt_seq = len(agent_events)
 
             def _push_event(
                 *,
@@ -251,99 +312,157 @@ class LocalInProcessWorker:
                 report_id=report_id,
                 mode=mode,
                 target_version=target_version,
+                require_plan_approval=require_plan_approval,
             )
 
-            # Stage 1a: Context Loader -> fan out to Prelim Search + Memory Bank
-            stages[0]["status"] = "running"
-            stages[0]["started_at"] = utc_now_iso()
-            stages[0]["detail"] = "Loading context, recalling Memory Bank & running preliminary search"
-            _push_event(
-                from_agent="context_loader",
-                to_agent="memory_recaller",
-                node_id="memory_recaller",
-                kind="memory",
-                label="Recall Long-Term Preferences",
-                detail=f"Querying Memory Bank for researcher '{user_id}'",
-                status="running",
-            )
-            _push_event(
-                from_agent="context_loader",
-                to_agent="prelim_researcher",
-                node_id="prelim_researcher",
-                kind="search",
-                label="Preliminary Grounded Search",
-                detail=f"Running initial google_search queries for '{topic[:60]}'",
-                status="running",
-            )
-            self.store.update_report(
-                report_id,
-                {
-                    "status": "running",
-                    "progress_pct": 12,
-                    "current_stage": "Recalling Memory Bank & running preliminary search...",
-                    "stages": copy.deepcopy(stages),
-                    "recalled_memories": recalled,
-                    "active_nodes": ["prelim_researcher", "memory_recaller"],
-                    "review_iteration": 0,
-                    "agent_events": copy.deepcopy(agent_events),
-                    "updated_at": utc_now_iso(),
-                },
-            )
-            time.sleep(max(0.02, self.step_delay * 0.7))
+            if mode == "resume":
+                # Pick up approved / user-edited subtopics from resume_payload or saved pending_plan
+                plan_subs = (
+                    (resume_payload or {}).get("subtopics")
+                    or ((existing.get("pending_plan") or {}).get("subtopics"))
+                    or []
+                )
+                subtopics = (
+                    _subtopics_from_plan(plan_subs)
+                    if plan_subs
+                    else _make_subtopics_for_topic(topic, "new", None)
+                )
+                stages[0]["status"] = "completed"
+                stages[0]["completed_at"] = stages[0].get("completed_at") or utc_now_iso()
+                stages[0]["duration_ms"] = stages[0].get("duration_ms") or 2180
+                resume_notes = str((resume_payload or {}).get("notes") or "").strip()
+                if resume_notes and resume_notes not in focus_areas:
+                    focus_areas = [*focus_areas, resume_notes]
+            else:
+                subtopics = _make_subtopics_for_topic(topic, mode, amendment)
 
-            _push_event(
-                from_agent="memory_recaller",
-                to_agent="planner",
-                node_id="memory_recaller",
-                kind="memory",
-                label=f"Loaded {len(recalled)} Preferences",
-                detail="Injected researcher formatting & citation preferences into planner",
-                status="completed",
-            )
-            _push_event(
-                from_agent="prelim_researcher",
-                to_agent="planner",
-                node_id="prelim_researcher",
-                kind="join",
-                label="Initial Context Joined",
-                detail="Merged preliminary grounding sources with recalled user preferences",
-                status="completed",
-            )
+                # Stage 1a: Context Loader -> fan out to Prelim Search + Memory Bank
+                stages[0]["status"] = "running"
+                stages[0]["started_at"] = utc_now_iso()
+                stages[0]["detail"] = "Loading context, recalling Memory Bank & running preliminary search"
+                _push_event(
+                    from_agent="context_loader",
+                    to_agent="memory_recaller",
+                    node_id="memory_recaller",
+                    kind="memory",
+                    label="Recall Long-Term Preferences",
+                    detail=f"Querying Memory Bank for researcher '{user_id}'",
+                    status="running",
+                )
+                _push_event(
+                    from_agent="context_loader",
+                    to_agent="prelim_researcher",
+                    node_id="prelim_researcher",
+                    kind="search",
+                    label="Preliminary Grounded Search",
+                    detail=f"Running initial google_search queries for '{topic[:60]}'",
+                    status="running",
+                )
+                self.store.update_report(
+                    report_id,
+                    {
+                        "status": "running",
+                        "progress_pct": 12,
+                        "current_stage": "Recalling Memory Bank & running preliminary search...",
+                        "stages": copy.deepcopy(stages),
+                        "recalled_memories": recalled,
+                        "active_nodes": ["prelim_researcher", "memory_recaller"],
+                        "review_iteration": 0,
+                        "agent_events": copy.deepcopy(agent_events),
+                        "updated_at": utc_now_iso(),
+                    },
+                )
+                time.sleep(max(0.02, self.step_delay * 0.7))
 
-            # Stage 1b: Planner / Orchestrator
-            stages[0]["detail"] = f"Planner decomposing topic into {len(subtopics)} parallel tracks"
-            _push_event(
-                from_agent="initial_context_join",
-                to_agent="planner",
-                node_id="planner",
-                kind="delegate",
-                label="Orchestrator Planning Sub-Topics",
-                detail=f"Decomposing '{topic[:60]}' into {len(subtopics)} non-overlapping sub-agents",
-                status="running",
-            )
-            self.store.update_report(
-                report_id,
-                {
-                    "progress_pct": 20,
-                    "current_stage": "Orchestrator planning parallel sub-topics...",
-                    "stages": copy.deepcopy(stages),
-                    "active_nodes": ["planner"],
-                    "agent_events": copy.deepcopy(agent_events),
-                    "updated_at": utc_now_iso(),
-                },
-            )
-            self.agent_logger.info(
-                "ADK planner decomposed topic into parallel sub-topics",
-                trace_id=tid,
-                report_id=report_id,
-                subtopics_count=len(subtopics),
-                memories_recalled=len(recalled),
-            )
-            time.sleep(max(0.02, self.step_delay * 0.8))
+                _push_event(
+                    from_agent="memory_recaller",
+                    to_agent="planner",
+                    node_id="memory_recaller",
+                    kind="memory",
+                    label=f"Loaded {len(recalled)} Preferences",
+                    detail="Injected researcher formatting & citation preferences into planner",
+                    status="completed",
+                )
+                _push_event(
+                    from_agent="prelim_researcher",
+                    to_agent="planner",
+                    node_id="prelim_researcher",
+                    kind="join",
+                    label="Initial Context Joined",
+                    detail="Merged preliminary grounding sources with recalled user preferences",
+                    status="completed",
+                )
 
-            stages[0]["status"] = "completed"
-            stages[0]["completed_at"] = utc_now_iso()
-            stages[0]["duration_ms"] = 2180
+                # Stage 1b: Planner / Orchestrator
+                stages[0]["detail"] = f"Planner decomposing topic into {len(subtopics)} parallel tracks"
+                _push_event(
+                    from_agent="initial_context_join",
+                    to_agent="planner",
+                    node_id="planner",
+                    kind="delegate",
+                    label="Orchestrator Planning Sub-Topics",
+                    detail=f"Decomposing '{topic[:60]}' into {len(subtopics)} non-overlapping sub-agents",
+                    status="running",
+                )
+                self.store.update_report(
+                    report_id,
+                    {
+                        "progress_pct": 20,
+                        "current_stage": "Orchestrator planning parallel sub-topics...",
+                        "stages": copy.deepcopy(stages),
+                        "active_nodes": ["planner"],
+                        "agent_events": copy.deepcopy(agent_events),
+                        "updated_at": utc_now_iso(),
+                    },
+                )
+                self.agent_logger.info(
+                    "ADK planner decomposed topic into parallel sub-topics",
+                    trace_id=tid,
+                    report_id=report_id,
+                    subtopics_count=len(subtopics),
+                    memories_recalled=len(recalled),
+                )
+                time.sleep(max(0.02, self.step_delay * 0.8))
+
+                stages[0]["status"] = "completed"
+                stages[0]["completed_at"] = utc_now_iso()
+                stages[0]["duration_ms"] = 2180
+
+                # HITL Plan Approval Gate: pause if require_plan_approval=True on new research
+                if mode == "new" and require_plan_approval:
+                    pending_plan = _build_pending_plan(topic, depth, subtopics)
+                    interrupt_id = f"approve_plan_{report_id}"
+                    _push_event(
+                        from_agent="planner",
+                        to_agent="plan_approval_gate",
+                        node_id="plan_approval_gate",
+                        kind="approval",
+                        label="Awaiting Human Plan Confirmation",
+                        detail=f"Proposed {len(subtopics)} parallel research tracks — review, edit, or approve to launch sub-agents",
+                        status="running",
+                    )
+                    self.store.update_report(
+                        report_id,
+                        {
+                            "status": "awaiting_approval",
+                            "progress_pct": 26,
+                            "current_stage": "Awaiting human plan confirmation...",
+                            "stages": copy.deepcopy(stages),
+                            "hitl_interrupt_id": interrupt_id,
+                            "pending_plan": pending_plan,
+                            "active_nodes": ["plan_approval_gate"],
+                            "agent_events": copy.deepcopy(agent_events),
+                            "updated_at": utc_now_iso(),
+                        },
+                    )
+                    self.agent_logger.info(
+                        "Paused research at HITL plan approval gate",
+                        trace_id=tid,
+                        report_id=report_id,
+                        interrupt_id=interrupt_id,
+                        subtopics_count=len(subtopics),
+                    )
+                    return
 
             # Stage 2: Parallel Research — Planner delegates to all sub-topic agents
             stages[1]["status"] = "running"

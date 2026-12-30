@@ -21,6 +21,7 @@ try:
         WorkerStore,
         compute_stage_failure_update,
     )
+    from .pii_redactor import PiiRedactor
     from .telemetry import (
         StructuredLogger,
         build_parent_context,
@@ -38,6 +39,7 @@ except ImportError:
         WorkerStore,
         compute_stage_failure_update,
     )
+    from pii_redactor import PiiRedactor  # type: ignore[no-redef]
     from telemetry import (  # type: ignore[no-redef]
         StructuredLogger,
         build_parent_context,
@@ -58,8 +60,8 @@ def _validate_worker_payload(body: Any) -> tuple[dict[str, Any] | None, str | No
         return (None, "Field 'report_id' is required")
 
     mode = str(body.get("mode") or "new").strip().lower()
-    if mode not in {"new", "amend"}:
-        return (None, "Field 'mode' must be 'new' or 'amend'")
+    if mode not in {"new", "amend", "resume"}:
+        return (None, "Field 'mode' must be 'new', 'amend', or 'resume'")
 
     topic = str(body.get("topic") or "").strip()
     amendment_instruction = body.get("amendment_instruction")
@@ -73,6 +75,13 @@ def _validate_worker_payload(body: Any) -> tuple[dict[str, Any] | None, str | No
     except (TypeError, ValueError):
         return (None, "Field 'target_version' must be an integer")
 
+    raw_approval = body.get("require_plan_approval")
+    require_plan_approval = (
+        bool(raw_approval) if isinstance(raw_approval, bool) else (mode == "new")
+    )
+    resume_payload = body.get("resume_payload") if isinstance(body.get("resume_payload"), dict) else None
+    interrupt_id = str(body.get("interrupt_id") or "").strip() or None
+
     payload = {
         "report_id": report_id,
         "user_id": str(body.get("user_id") or "default-researcher").strip() or "default-researcher",
@@ -80,7 +89,10 @@ def _validate_worker_payload(body: Any) -> tuple[dict[str, Any] | None, str | No
         "topic": topic,
         "depth": str(body.get("depth") or "standard").strip().lower(),
         "focus_areas": body.get("focus_areas") if isinstance(body.get("focus_areas"), list) else [],
+        "require_plan_approval": require_plan_approval,
         "mode": mode,
+        "interrupt_id": interrupt_id,
+        "resume_payload": resume_payload,
         "amendment_instruction": str(amendment_instruction).strip() if amendment_instruction else None,
         "target_version": max(1, target_version),
     }
@@ -207,12 +219,17 @@ def process_research_job(
     traceparent: str,
     trace_id: str,
     retry_count: int = 0,
+    redactor: PiiRedactor | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """Execute a single research or amendment job by streaming from Agent Runtime."""
+    """Execute a single research, amendment, or HITL resume job by streaming from Agent Runtime."""
     report_id = payload["report_id"]
     target_version = payload["target_version"]
     mode = payload["mode"]
     started = time.monotonic()
+    active_redactor = redactor or PiiRedactor(
+        project_id=config.project_id,
+        enable_cloud_dlp=config.enable_cloud_dlp,
+    )
 
     existing = store.get_report(report_id)
     prior_report: dict[str, Any] | None = None
@@ -224,39 +241,69 @@ def process_research_job(
             if prev_ver and isinstance(prev_ver.get("report"), dict):
                 prior_report = prev_ver["report"]
 
-    # Transition report to running immediately
+    initial_status = "researching" if mode == "resume" else "running"
+    initial_stage_msg = (
+        "Resuming approved research plan with parallel sub-agents..."
+        if mode == "resume"
+        else (
+            "Connecting to Agent Runtime for amendment..."
+            if mode == "amend"
+            else "Connecting to Agent Runtime..."
+        )
+    )
     store.update_report(
         report_id,
         {
-            "status": "running",
-            "progress_pct": max(8, int((existing or {}).get("progress_pct", 5))),
-            "current_stage": (
-                "Connecting to Agent Runtime for amendment..."
-                if mode == "amend"
-                else "Connecting to Agent Runtime..."
+            "status": initial_status,
+            "progress_pct": max(
+                28 if mode == "resume" else 8,
+                int((existing or {}).get("progress_pct", 5)),
             ),
+            "current_stage": initial_stage_msg,
             "trace_id": trace_id,
             "error": None,
             "updated_at": utc_now_iso(),
         },
     )
 
+    resume_payload = payload.get("resume_payload")
+    if mode == "resume" and isinstance(existing, dict):
+        resume_payload = dict(resume_payload or {})
+        if "pending_plan" not in resume_payload and isinstance(existing.get("pending_plan"), dict):
+            resume_payload["pending_plan"] = existing["pending_plan"]
+        if "subtopics" not in resume_payload and isinstance(
+            (existing.get("pending_plan") or {}).get("subtopics"), list
+        ):
+            resume_payload["subtopics"] = existing["pending_plan"]["subtopics"]
+
+    interrupt_id = payload.get("interrupt_id") or (
+        (existing or {}).get("hitl_interrupt_id") if mode == "resume" else None
+    )
+
     agent_request: dict[str, Any] = {
         "report_id": report_id,
         "user_id": payload["user_id"],
-        "session_id": payload["session_id"],
+        "session_id": payload["session_id"] or (existing or {}).get("session_id"),
         "topic": payload["topic"] or (existing or {}).get("topic", ""),
         "depth": payload["depth"],
         "focus_areas": payload["focus_areas"],
+        "require_plan_approval": bool(payload.get("require_plan_approval", mode == "new")),
         "mode": mode,
+        "interrupt_id": interrupt_id,
+        "resume_payload": resume_payload,
         "amendment_instruction": payload["amendment_instruction"],
         "prior_report": prior_report,
         "target_version": target_version,
     }
 
     completed_event: dict[str, Any] | None = None
+    awaiting_approval_event: dict[str, Any] | None = None
     last_stage_write = 0.0
-    rolling_agent_events: list[dict[str, Any]] = []
+    rolling_agent_events: list[dict[str, Any]] = list((existing or {}).get("agent_events") or [])[-40:]
+
+    def _scrub_events(events_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        cleaned, _, _, _ = active_redactor.redact_structure(events_list[-40:])
+        return cleaned if isinstance(cleaned, list) else events_list[-40:]
 
     try:
         for event in agent_client.stream_research(agent_request, traceparent=traceparent):
@@ -264,9 +311,11 @@ def process_research_job(
 
             if ev_type == "started":
                 started_update: dict[str, Any] = {
-                    "status": "running",
+                    "status": initial_status,
                     "progress_pct": max(10, int(event.get("progress_pct") or 10)),
-                    "current_stage": str(event.get("message") or "Starting multi-agent workflow..."),
+                    "current_stage": active_redactor.redact_text(
+                        str(event.get("message") or "Starting multi-agent workflow...")
+                    ).text,
                     "updated_at": utc_now_iso(),
                 }
                 if isinstance(event.get("active_nodes"), list):
@@ -274,9 +323,47 @@ def process_research_job(
                 if event.get("review_iteration") is not None:
                     started_update["review_iteration"] = int(event["review_iteration"])
                 if isinstance(event.get("agent_events"), list):
-                    rolling_agent_events = list(event["agent_events"])[-40:]
+                    rolling_agent_events = _scrub_events(list(event["agent_events"]))
                     started_update["agent_events"] = list(rolling_agent_events)
                 store.update_report(report_id, started_update)
+            elif ev_type == "awaiting_approval":
+                awaiting_approval_event = event
+                resolved_interrupt = str(
+                    event.get("interrupt_id")
+                    or event.get("hitl_interrupt_id")
+                    or f"approve_plan_{report_id}"
+                )
+                pause_update: dict[str, Any] = {
+                    "status": "awaiting_approval",
+                    "progress_pct": max(24, int(event.get("progress_pct") or 26)),
+                    "current_stage": active_redactor.redact_text(
+                        str(event.get("message") or "Awaiting human plan confirmation...")
+                    ).text,
+                    "hitl_interrupt_id": resolved_interrupt,
+                    "active_nodes": (
+                        [str(n) for n in event["active_nodes"]]
+                        if isinstance(event.get("active_nodes"), list)
+                        else ["plan_approval_gate"]
+                    ),
+                    "updated_at": utc_now_iso(),
+                }
+                if isinstance(event.get("pending_plan"), dict):
+                    pause_update["pending_plan"] = event["pending_plan"]
+                if isinstance(event.get("stages"), list):
+                    pause_update["stages"] = event["stages"]
+                if isinstance(event.get("recalled_memories"), list):
+                    pause_update["recalled_memories"] = event["recalled_memories"]
+                if isinstance(event.get("agent_events"), list):
+                    rolling_agent_events = _scrub_events(list(event["agent_events"]))
+                    pause_update["agent_events"] = list(rolling_agent_events)
+                if event.get("session_id"):
+                    pause_update["session_id"] = event["session_id"]
+                store.update_report(report_id, pause_update)
+                logger.info(
+                    "Research paused at HITL plan approval gate",
+                    report_id=report_id,
+                    interrupt_id=resolved_interrupt,
+                )
             elif ev_type in {"stage", "subtopic_update", "agent_event"}:
                 now_mono = time.monotonic()
                 stage_update: dict[str, Any] = {
@@ -314,11 +401,11 @@ def process_research_job(
                 if event.get("review_iteration") is not None:
                     stage_update["review_iteration"] = int(event["review_iteration"])
                 if isinstance(event.get("agent_events"), list):
-                    rolling_agent_events = list(event["agent_events"])[-40:]
+                    rolling_agent_events = _scrub_events(list(event["agent_events"]))
                     stage_update["agent_events"] = list(rolling_agent_events)
                 elif isinstance(event.get("agent_event"), dict):
                     rolling_agent_events.append(event["agent_event"])
-                    rolling_agent_events = rolling_agent_events[-40:]
+                    rolling_agent_events = _scrub_events(rolling_agent_events)
                     stage_update["agent_events"] = list(rolling_agent_events)
                 elif ev_type == "agent_event" and event.get("node_id"):
                     rolling_agent_events.append(
@@ -339,11 +426,13 @@ def process_research_job(
                             }
                         }
                     )
-                    rolling_agent_events = rolling_agent_events[-40:]
+                    rolling_agent_events = _scrub_events(rolling_agent_events)
                     stage_update["agent_events"] = list(rolling_agent_events)
 
                 if event.get("message"):
-                    stage_update["current_stage"] = str(event["message"])
+                    stage_update["current_stage"] = active_redactor.redact_text(
+                        str(event["message"])
+                    ).text
                 elif ev_type == "subtopic_update":
                     subs = stage_update.get("subtopics") or []
                     if subs:
@@ -382,10 +471,29 @@ def process_research_job(
             elif ev_type == "completed":
                 completed_event = event
             elif ev_type == "error":
-                err_msg = sanitize_error_message(event.get("error") or "Agent Runtime returned error")
+                err_msg = sanitize_error_message(
+                    event.get("error") or "Agent Runtime returned error",
+                    redactor=active_redactor,
+                )
                 raise AgentRuntimeError(err_msg, retryable=False)
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
+
+        if awaiting_approval_event is not None and completed_event is None:
+            resolved_interrupt = str(
+                awaiting_approval_event.get("interrupt_id")
+                or awaiting_approval_event.get("hitl_interrupt_id")
+                or f"approve_plan_{report_id}"
+            )
+            return (
+                {
+                    "status": "awaiting_approval",
+                    "report_id": report_id,
+                    "interrupt_id": resolved_interrupt,
+                    "trace_id": trace_id,
+                },
+                200,
+            )
 
         if completed_event is not None:
             parent_update, version_doc = _build_completion_updates(
@@ -395,16 +503,16 @@ def process_research_job(
                 elapsed_ms=elapsed_ms,
                 model_default=config.gemini_model_id,
             )
+            if isinstance(parent_update.get("agent_events"), list):
+                parent_update["agent_events"] = _scrub_events(parent_update["agent_events"])
             store.update_report(report_id, parent_update)
             if version_doc.get("report") is not None:
                 store.save_version(report_id, int(version_doc["version"]), version_doc)
 
-            # Mirror a concise research-interest memory for fallback Memory Bank display
+            # Mirror a PII-scrubbed concise research-interest memory for fallback Memory Bank display
             try:
-                topic_summary = (
-                    f"Researched '{agent_request['topic'][:120]}' "
-                    f"({payload['depth']} depth)"
-                )
+                clean_topic = active_redactor.redact_text(agent_request["topic"][:120]).text
+                topic_summary = f"Researched '{clean_topic}' ({payload['depth']} depth)"
                 store.record_memory_fallback(
                     payload["user_id"], topic_summary, topic="Research History"
                 )
@@ -428,8 +536,23 @@ def process_research_job(
                 200,
             )
 
-        # Agent stream ended without an explicit completed event — check if agent wrote directly to Firestore
+        # Agent stream ended without an explicit completed/awaiting_approval event — check Firestore
         refreshed = store.get_report(report_id)
+        if refreshed and refreshed.get("status") == "awaiting_approval":
+            logger.info(
+                "Research paused at HITL gate directly by Agent Runtime",
+                report_id=report_id,
+                interrupt_id=refreshed.get("hitl_interrupt_id"),
+            )
+            return (
+                {
+                    "status": "awaiting_approval",
+                    "report_id": report_id,
+                    "interrupt_id": refreshed.get("hitl_interrupt_id"),
+                    "trace_id": refreshed.get("trace_id") or trace_id,
+                },
+                200,
+            )
         if refreshed and refreshed.get("status") == "completed":
             logger.info(
                 "Research job finalized directly by Agent Runtime",
@@ -451,7 +574,7 @@ def process_research_job(
         )
 
     except AgentRuntimeError as exc:
-        clean_err = sanitize_error_message(exc)
+        clean_err = sanitize_error_message(exc, redactor=active_redactor)
         logger.error(
             "Agent Runtime execution failed",
             report_id=report_id,
@@ -482,7 +605,7 @@ def process_research_job(
         )
 
     except Exception as exc:
-        clean_err = sanitize_error_message(exc)
+        clean_err = sanitize_error_message(exc, redactor=active_redactor)
         logger.error(
             "Unhandled error in research worker",
             report_id=report_id,
@@ -522,7 +645,11 @@ def handle_worker_request(
         return (jsonify({"error": "Method not allowed"}), 405)
 
     cfg = config or WorkerConfig.from_env()
-    logger = StructuredLogger("research-worker", cfg.project_id)
+    redactor = PiiRedactor(
+        project_id=cfg.project_id,
+        enable_cloud_dlp=cfg.enable_cloud_dlp,
+    )
+    logger = StructuredLogger("research-worker", cfg.project_id, redactor=redactor)
     tracer = configure_tracing(
         "research-worker",
         cfg.project_id,
@@ -565,6 +692,7 @@ def handle_worker_request(
             traceparent=traceparent,
             trace_id=tid,
             retry_count=retry_count,
+            redactor=redactor,
         )
         span.set_attribute("worker.result_status", result.get("status", "unknown"))
         return (jsonify(result), status_code)

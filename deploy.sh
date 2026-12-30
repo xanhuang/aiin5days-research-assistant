@@ -362,14 +362,32 @@ WEB_APP_URL="$(terraform output -raw web_app_url)"
 CLOUD_TRACE_URL="$(terraform output -raw cloud_trace_url)"
 CLOUD_MONITORING_URL="$(terraform output -raw cloud_monitoring_dashboard_url)"
 
-# Because Agent Runtime ignores spec[0].container_spec in Terraform lifecycle
-# to prevent state drift, roll out the freshly built container image explicitly
-# on updates (existing engines).
+# Because Agent Runtime ignores spec[0].container_spec and spec[0].deployment_spec
+# in Terraform lifecycle to prevent state drift, roll out the freshly built container
+# image AND ensure ENABLE_CLOUD_DLP=true is present in deploymentSpec.env on updates.
 if [[ "${AGENT_ALREADY_IN_STATE}" == "true" && "${SKIP_AGENT_BUILD}" == "false" ]]; then
   log_info "Updating existing Vertex AI Agent Runtime container image to ${AGENT_IMAGE_URI}..."
   ACCESS_TOKEN="$(refresh_access_token)"
-  PATCH_URL="https://${REGION}-aiplatform.googleapis.com/v1beta1/${AGENT_RUNTIME_RESOURCE_NAME}?updateMask=spec.containerSpec"
-  PATCH_PAYLOAD="{\"spec\":{\"containerSpec\":{\"imageUri\":\"${AGENT_IMAGE_URI}\",\"port\":8080}}}"
+  CURRENT_ENGINE_JSON="$(curl -fsS "https://${REGION}-aiplatform.googleapis.com/v1beta1/${AGENT_RUNTIME_RESOURCE_NAME}" \
+    -H "Authorization: Bearer ${ACCESS_TOKEN}" \
+    -H "x-goog-user-project: ${PROJECT_ID}")"
+  PATCH_PAYLOAD="$(printf '%s' "${CURRENT_ENGINE_JSON}" | python3 -c '
+import json, sys
+img = sys.argv[1]
+eng = json.load(sys.stdin)
+dep = dict(eng.get("spec", {}).get("deploymentSpec", {}))
+env_list = list(dep.get("env", []))
+env_map = {e["name"]: e["value"] for e in env_list if isinstance(e, dict) and "name" in e}
+env_map["ENABLE_CLOUD_DLP"] = "true"
+dep["env"] = [{"name": k, "value": v} for k, v in env_map.items()]
+print(json.dumps({
+    "spec": {
+        "containerSpec": {"imageUri": img, "port": 8080},
+        "deploymentSpec": dep,
+    }
+}))
+' "${AGENT_IMAGE_URI}")"
+  PATCH_URL="https://${REGION}-aiplatform.googleapis.com/v1beta1/${AGENT_RUNTIME_RESOURCE_NAME}?updateMask=spec.containerSpec,spec.deploymentSpec.env"
   OP_JSON="$(curl -fsS -X PATCH "${PATCH_URL}" \
     -H "Authorization: Bearer ${ACCESS_TOKEN}" \
     -H "x-goog-user-project: ${PROJECT_ID}" \

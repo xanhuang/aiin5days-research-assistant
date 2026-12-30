@@ -100,6 +100,11 @@ resource "google_vertex_ai_reasoning_engine" "research_agent" {
       }
 
       env {
+        name  = "ENABLE_CLOUD_DLP"
+        value = "true"
+      }
+
+      env {
         name  = "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY"
         value = "true"
       }

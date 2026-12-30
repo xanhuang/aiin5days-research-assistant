@@ -36,6 +36,7 @@ class AgentSettings:
     max_citations: int = 35
     max_review_elapsed_seconds: int = 360
     enable_context_cache: bool = False
+    enable_cloud_dlp: bool = False
 
     @classmethod
     def from_env(cls) -> AgentSettings:
@@ -69,6 +70,7 @@ class AgentSettings:
                 30, int(os.getenv("MAX_REVIEW_ELAPSED_SECONDS", "360"))
             ),
             enable_context_cache=_env_bool("ENABLE_CONTEXT_CACHE", default=default_cache),
+            enable_cloud_dlp=_env_bool("ENABLE_CLOUD_DLP", default=False),
         )
 
     @property

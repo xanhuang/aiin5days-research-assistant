@@ -2,6 +2,9 @@ import type {
   AgentEvent,
   AmendReportRequest,
   AmendReportResponse,
+  ApprovalDecision,
+  ApprovePlanRequest,
+  ApprovePlanResponse,
   ChartSeries,
   ChartSpec,
   HealthResponse,
@@ -10,6 +13,8 @@ import type {
   LogsResponse,
   MemoryResponse,
   ObservabilityMetrics,
+  PendingPlanSubtopic,
+  PendingResearchPlan,
   PipelineStage,
   ReportVersionDoc,
   ReportVersionSummary,
@@ -358,6 +363,43 @@ function normalizeAgentEvents(raw: unknown): AgentEvent[] {
     .filter((ev): ev is AgentEvent => ev !== null && Boolean(ev.label || ev.detail));
 }
 
+function normalizePendingPlan(raw: unknown): PendingResearchPlan | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawSubs = Array.isArray(obj.subtopics) ? obj.subtopics : [];
+  const subtopics: PendingPlanSubtopic[] = rawSubs.map((st, idx) => {
+    const item = st as Record<string, unknown>;
+    const rawQs = item.research_questions ?? item.questions ?? [];
+    const rawMetrics = item.key_metrics_to_find ?? item.key_metrics ?? [];
+    return {
+      id: String(item.id ?? `sub_${idx + 1}`),
+      title: String(item.title ?? `Sub-topic ${idx + 1}`),
+      research_questions: Array.isArray(rawQs) ? rawQs.map(String).filter(Boolean) : [],
+      suggested_visual_type:
+        typeof item.suggested_visual_type === 'string' ? item.suggested_visual_type : undefined,
+      key_metrics_to_find: Array.isArray(rawMetrics) ? rawMetrics.map(String).filter(Boolean) : [],
+    };
+  });
+  return {
+    title_idea: typeof obj.title_idea === 'string' ? obj.title_idea : undefined,
+    research_angle: typeof obj.research_angle === 'string' ? obj.research_angle : undefined,
+    category: typeof obj.category === 'string' ? obj.category : undefined,
+    subtopics,
+  };
+}
+
+function normalizeApprovalDecision(raw: unknown): ApprovalDecision | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.approved !== 'boolean') return null;
+  return {
+    approved: obj.approved,
+    notes: typeof obj.notes === 'string' ? obj.notes : null,
+    edited: Boolean(obj.edited),
+    decided_at: typeof obj.decided_at === 'string' ? obj.decided_at : undefined,
+  };
+}
+
 function normalizeReportRecord(raw: Record<string, unknown>): ResearchReportRecord {
   const reportObj = normalizeInfographicReport(raw.report ?? raw.infographic_report);
   const stages = normalizeStages(raw.stages ?? raw.pipeline_stages);
@@ -408,9 +450,19 @@ function normalizeReportRecord(raw: Record<string, unknown>): ResearchReportReco
     category: typeof raw.category === 'string' && raw.category ? raw.category : reportObj?.category,
     depth: raw.depth === 'comprehensive' ? 'comprehensive' : 'standard',
     focus_areas: Array.isArray(raw.focus_areas) ? raw.focus_areas.map(String) : undefined,
-    status: (['queued', 'running', 'completed', 'failed'].includes(String(raw.status))
-      ? String(raw.status)
-      : 'running') as ResearchReportRecord['status'],
+    status: (
+      [
+        'queued',
+        'running',
+        'researching',
+        'awaiting_approval',
+        'completed',
+        'failed',
+        'cancelled',
+      ].includes(String(raw.status))
+        ? String(raw.status)
+        : 'running'
+    ) as ResearchReportRecord['status'],
     progress_pct: Number(raw.progress_pct ?? 0) || 0,
     current_stage: typeof raw.current_stage === 'string' ? raw.current_stage : undefined,
     current_version: currentVersion,
@@ -424,6 +476,12 @@ function normalizeReportRecord(raw: Record<string, unknown>): ResearchReportReco
           : null,
     amendment_instruction:
       typeof raw.amendment_instruction === 'string' ? raw.amendment_instruction : null,
+    require_plan_approval:
+      typeof raw.require_plan_approval === 'boolean' ? raw.require_plan_approval : undefined,
+    hitl_interrupt_id:
+      typeof raw.hitl_interrupt_id === 'string' ? raw.hitl_interrupt_id : null,
+    pending_plan: normalizePendingPlan(raw.pending_plan),
+    approval_decision: normalizeApprovalDecision(raw.approval_decision),
     pdf_available: Boolean(raw.pdf_available || raw.pdf_gcs_uri),
     pdf_gcs_uri: typeof raw.pdf_gcs_uri === 'string' ? raw.pdf_gcs_uri : null,
     created_at: String(raw.created_at ?? new Date().toISOString()),
@@ -524,6 +582,19 @@ export const apiClient = {
     });
   },
 
+  async approvePlan(
+    reportId: string,
+    payload: ApprovePlanRequest,
+  ): Promise<ApprovePlanResponse> {
+    return requestJson<ApprovePlanResponse>(
+      `/api/reports/${encodeURIComponent(reportId)}/approve`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
   async listReports(userId: string, limit = 30): Promise<ResearchReportSummary[]> {
     const params = new URLSearchParams({ user_id: userId, limit: String(limit) });
     const data = await requestJson<
@@ -608,11 +679,15 @@ export const apiClient = {
 
   async getMemories(userId: string): Promise<MemoryResponse> {
     const params = new URLSearchParams({ user_id: userId });
-    const raw = await requestJson<MemoryResponse>(`/api/memory?${params.toString()}`);
+    const raw = await requestJson<
+      MemoryResponse & { pii_redaction?: { enabled?: boolean; engine?: string } }
+    >(`/api/memory?${params.toString()}`);
     return {
       user_id: raw.user_id || userId,
       source: raw.source || 'local_store',
       memories: Array.isArray(raw.memories) ? raw.memories : [],
+      pii_redacted: raw.pii_redacted ?? raw.pii_redaction?.enabled,
+      dlp_engine: raw.dlp_engine ?? raw.pii_redaction?.engine,
     };
   },
 
@@ -711,7 +786,15 @@ export const apiClient = {
     params.set('limit', String(opts.limit ?? 100));
 
     const raw = await requestJson<
-      { logs?: LogEntry[]; console_base_url?: string; console_url?: string } | LogEntry[]
+      | {
+          logs?: LogEntry[];
+          console_base_url?: string;
+          console_url?: string;
+          pii_redacted?: boolean;
+          dlp_engine?: string;
+          pii_redaction?: { enabled?: boolean; engine?: string };
+        }
+      | LogEntry[]
     >(`/api/observability/logs?${params.toString()}`);
     if (Array.isArray(raw)) {
       return { logs: raw };
@@ -719,6 +802,8 @@ export const apiClient = {
     return {
       logs: Array.isArray(raw.logs) ? raw.logs : [],
       console_base_url: raw.console_base_url ?? raw.console_url,
+      pii_redacted: raw.pii_redacted ?? raw.pii_redaction?.enabled,
+      dlp_engine: raw.dlp_engine ?? raw.pii_redaction?.engine,
     };
   },
 

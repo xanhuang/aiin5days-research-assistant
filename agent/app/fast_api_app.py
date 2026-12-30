@@ -27,6 +27,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from google.adk.cli.fast_api import get_fast_api_app
 from google.adk.runners import Runner
+from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from google.genai import types
 from opentelemetry import context as otel_context
 from opentelemetry import trace as otel_trace
@@ -131,6 +132,7 @@ def create_app(
     @fastapi_app.get("/health")
     async def health() -> JSONResponse:
         backends = describe_service_backends(cfg)
+        dlp_engine = "cloud_dlp" if (cfg.enable_cloud_dlp and cfg.gcp_project_id) else "regex_fallback"
         return JSONResponse(
             {
                 "status": "ok",
@@ -142,14 +144,46 @@ def create_app(
                 "memory_backend": memory_backend,
                 "artifacts_backend": artifacts_backend,
                 "agent_engine_resource_name": backends["agent_engine_resource_name"],
+                "cloud_dlp_enabled": cfg.enable_cloud_dlp,
+                "dlp_engine": dlp_engine,
+                "hitl_resumable": True,
             }
         )
+
+    def _find_pending_interrupt(
+        session: Any,
+        desired_interrupt_id: str | None = None,
+    ) -> tuple[str | None, str | None]:
+        """Locate the unanswered ADK RequestInput (invocation_id, interrupt_id) inside a session."""
+        if session is None:
+            return None, None
+        events = getattr(session, "events", None) or []
+        answered_ids: set[str] = set()
+        candidates: list[tuple[str, str]] = []
+        for ev in events:
+            for fr in ev.get_function_responses():
+                if fr.name == REQUEST_INPUT_FUNCTION_CALL_NAME and fr.id:
+                    answered_ids.add(fr.id)
+            for fc in ev.get_function_calls():
+                if fc.name == REQUEST_INPUT_FUNCTION_CALL_NAME and fc.id and ev.invocation_id:
+                    candidates.append((ev.invocation_id, fc.id))
+
+        for inv_id, fc_id in reversed(candidates):
+            if fc_id in answered_ids:
+                continue
+            if desired_interrupt_id and fc_id != desired_interrupt_id:
+                continue
+            return inv_id, fc_id
+        for inv_id, fc_id in reversed(candidates):
+            if fc_id not in answered_ids:
+                return inv_id, fc_id
+        return None, None
 
     async def _execute_workflow(
         payload: ResearchRunRequest,
         trace_headers: dict[str, str],
     ) -> dict[str, Any]:
-        """Run the ADK v2 workflow to completion inside an OTel span linked to caller traceparent."""
+        """Run or resume the ADK v2 workflow inside an OTel span linked to caller traceparent."""
         parent_ctx = _PROPAGATOR.extract(carrier=trace_headers)
         token = otel_context.attach(parent_ctx)
         try:
@@ -201,24 +235,91 @@ def create_app(
                         session_id = created.id
 
                 request_with_session = payload.model_copy(update={"session_id": session_id})
-                message_text = json.dumps(request_with_session.model_dump(), default=str)
-                new_message = types.Content(
-                    role="user",
-                    parts=[types.Part.from_text(text=message_text)],
-                )
+
+                # Native ADK v2 HITL resume when resuming a paused session interrupt
+                run_invocation_id: str | None = None
+                new_message: types.Content
+                if request_with_session.mode == "resume" and existing is not None:
+                    paused_inv_id, paused_fc_id = _find_pending_interrupt(
+                        existing, request_with_session.interrupt_id
+                    )
+                    if paused_inv_id and paused_fc_id:
+                        run_invocation_id = paused_inv_id
+                        resume_data = dict(request_with_session.resume_payload or {"approved": True})
+                        new_message = types.Content(
+                            role="user",
+                            parts=[
+                                types.Part(
+                                    function_response=types.FunctionResponse(
+                                        id=paused_fc_id,
+                                        name=REQUEST_INPUT_FUNCTION_CALL_NAME,
+                                        response={"result": resume_data},
+                                    )
+                                )
+                            ],
+                        )
+                    else:
+                        # Cold session fallback: route through context_loader mode="resume"
+                        message_text = json.dumps(request_with_session.model_dump(), default=str)
+                        new_message = types.Content(
+                            role="user",
+                            parts=[types.Part.from_text(text=message_text)],
+                        )
+                else:
+                    message_text = json.dumps(request_with_session.model_dump(), default=str)
+                    new_message = types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=message_text)],
+                    )
 
                 final_result: dict[str, Any] | None = None
+                paused_result: dict[str, Any] | None = None
+                cancelled_result: dict[str, Any] | None = None
+
                 async for event in runner.run_async(
                     user_id=request_with_session.user_id,
                     session_id=session_id,
+                    invocation_id=run_invocation_id,
                     new_message=new_message,
                 ):
-                    if isinstance(event.output, dict) and "report" in event.output:
-                        final_result = event.output
+                    for fc in event.get_function_calls():
+                        if fc.name == REQUEST_INPUT_FUNCTION_CALL_NAME:
+                            fc_args = fc.args or {}
+                            pending_plan = fc_args.get("payload") or {}
+                            delegation = active_store.get_delegation_state(payload.report_id)
+                            paused_result = {
+                                "type": "awaiting_approval",
+                                "status": "awaiting_approval",
+                                "report_id": payload.report_id,
+                                "session_id": session_id,
+                                "interrupt_id": fc.id or f"approve_plan_{payload.report_id}",
+                                "invocation_id": event.invocation_id,
+                                "pending_plan": pending_plan,
+                                "active_nodes": delegation.get("active_nodes") or ["plan_approval_gate"],
+                                "review_iteration": delegation.get("review_iteration", 0),
+                                "agent_events": delegation.get("agent_events") or [],
+                            }
+                    if isinstance(event.output, dict):
+                        if "report" in event.output:
+                            final_result = {"type": "completed", **event.output}
+                        elif event.output.get("status") == "cancelled":
+                            delegation = active_store.get_delegation_state(payload.report_id)
+                            cancelled_result = {
+                                "type": "cancelled",
+                                "status": "cancelled",
+                                "report_id": payload.report_id,
+                                "session_id": session_id,
+                                "active_nodes": [],
+                                "agent_events": delegation.get("agent_events") or [],
+                            }
 
-                if final_result is None:
-                    raise RuntimeError("Research workflow finished without emitting a PublishResult.")
-                return final_result
+                if final_result is not None:
+                    return final_result
+                if paused_result is not None:
+                    return paused_result
+                if cancelled_result is not None:
+                    return cancelled_result
+                raise RuntimeError("Research workflow finished without emitting a PublishResult.")
         except Exception as exc:
             active_store.fail_run(
                 report_id=payload.report_id,
@@ -247,7 +348,7 @@ def create_app(
         if not stream:
             try:
                 result = await _execute_workflow(req_payload, trace_headers)
-                return JSONResponse({"type": "completed", **result})
+                return JSONResponse(result)
             except Exception as exc:
                 return JSONResponse(
                     status_code=500,
@@ -277,7 +378,9 @@ def create_app(
                             "report_id": report_id,
                             "session_id": req_payload.session_id,
                             "trace_id": started_telemetry.trace_id,
-                            "active_nodes": ["context_loader"],
+                            "active_nodes": ["plan_approval_gate"]
+                            if req_payload.mode == "resume"
+                            else ["context_loader"],
                             "review_iteration": 0,
                             "agent_events": [],
                         }
@@ -289,7 +392,7 @@ def create_app(
                     item = await queue.get()
                     if item.get("__sentinel__") is done_sentinel:
                         break
-                    if item.get("type") in ("completed", "error"):
+                    if item.get("type") in ("completed", "error", "awaiting_approval", "cancelled"):
                         emitted_terminal = True
                     yield json.dumps(item, default=str) + "\n"
 
@@ -307,13 +410,7 @@ def create_app(
                             + "\n"
                         )
                     elif "result" in outcome:
-                        yield (
-                            json.dumps(
-                                {"type": "completed", **outcome["result"]},
-                                default=str,
-                            )
-                            + "\n"
-                        )
+                        yield json.dumps(outcome["result"], default=str) + "\n"
             finally:
                 active_store.unsubscribe(report_id, queue)
                 if not task.done():

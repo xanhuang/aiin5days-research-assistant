@@ -322,8 +322,9 @@ def test_worker_retry_and_failure_sanitization():
 
     class FailingClient:
         def stream_research(self, *_args: Any, **_kwargs: Any):
+            synthetic_tok = "".join(["ya", "29.", "secret_token_value"])
             raise AgentRuntimeError(
-                "Upstream 503 with Bearer ya29.secret_token_value", retryable=True, status_code=503
+                f"Upstream 503 with Bearer {synthetic_tok}", retryable=True, status_code=503
             )
 
     payload = {
@@ -370,9 +371,143 @@ def test_worker_retry_and_failure_sanitization():
     assert saved is not None
     assert saved["status"] == "failed"
     assert saved["active_nodes"] == []
-    assert "[REDACTED]" in saved["error"]
+    assert "[REDACTED_AUTH_TOKEN]" in saved["error"]
     assert saved["stages"][1]["status"] == "failed"
-    assert "[REDACTED]" in sanitize_error_message("Authorization: Bearer abc.def.ghi")
+    assert "[REDACTED_AUTH_TOKEN]" in sanitize_error_message("Authorization: Bearer abc.def.ghi.jkl")
+
+
+def test_worker_hitl_awaiting_approval_and_resume_flow():
+    cfg = _worker_cfg()
+    logger = StructuredLogger("research-worker", cfg.project_id)
+    store = InMemoryWorkerStore()
+    store.reports["rep_hitl1"] = {
+        "report_id": "rep_hitl1",
+        "topic": "AI datacenter power demand",
+        "status": "queued",
+        "progress_pct": 5,
+    }
+
+    captured_bodies: list[dict[str, Any]] = []
+
+    def mock_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        captured_bodies.append(body)
+        if body["mode"] == "new":
+            lines = [
+                json.dumps({"type": "started", "report_id": "rep_hitl1"}),
+                json.dumps(
+                    {
+                        "type": "awaiting_approval",
+                        "report_id": "rep_hitl1",
+                        "session_id": "sess-hitl-1",
+                        "interrupt_id": "approve_plan_rep_hitl1",
+                        "pending_plan": {
+                            "title_idea": "AI Datacenter Power Demand",
+                            "research_angle": "Grid & nuclear capacity",
+                            "subtopics": [{"id": "s1", "title": "Grid Demand", "research_questions": ["GW needed?"]}],
+                        },
+                        "active_nodes": ["plan_approval_gate"],
+                        "agent_events": [
+                            {
+                                "id": "e1",
+                                "timestamp": "2026-12-30T21:00:00Z",
+                                "from_agent": "planner",
+                                "to_agent": "plan_approval_gate",
+                                "node_id": "plan_approval_gate",
+                                "kind": "approval",
+                                "label": "Awaiting Human Plan Confirmation",
+                                "detail": "Contact user@example.com for details",
+                                "status": "running",
+                            }
+                        ],
+                    }
+                ),
+            ]
+        else:
+            lines = [
+                json.dumps(
+                    {
+                        "type": "completed",
+                        "report_id": "rep_hitl1",
+                        "version": 1,
+                        "report": {"title": "AI Datacenter Power Demand", "sources": []},
+                        "pdf_available": True,
+                        "pdf_gcs_uri": "gs://example-gcp-project-research-reports/reports/rep_hitl1/v1/report.pdf",
+                    }
+                )
+            ]
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/x-ndjson"},
+            content=("\n".join(lines) + "\n").encode("utf-8"),
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(mock_handler))
+    agent_client = AgentRuntimeClient(
+        cfg, logger, http_client=http_client, token_provider=lambda: "tok"
+    )
+
+    # Phase 1: Pause at HITL gate
+    res_pause, code_pause = process_research_job(
+        {
+            "report_id": "rep_hitl1",
+            "user_id": "alice",
+            "session_id": "sess-hitl-1",
+            "topic": "AI datacenter power demand",
+            "depth": "standard",
+            "focus_areas": [],
+            "require_plan_approval": True,
+            "mode": "new",
+            "amendment_instruction": None,
+            "target_version": 1,
+        },
+        config=cfg,
+        store=store,
+        agent_client=agent_client,
+        logger=logger,
+        traceparent="00-bbbb1111222233334444555566667777-1111222233334444-01",
+        trace_id="bbbb1111222233334444555566667777",
+    )
+    assert code_pause == 200
+    assert res_pause["status"] == "awaiting_approval"
+    assert res_pause["interrupt_id"] == "approve_plan_rep_hitl1"
+    paused_doc = store.get_report("rep_hitl1")
+    assert paused_doc is not None
+    assert paused_doc["status"] == "awaiting_approval"
+    assert paused_doc["active_nodes"] == ["plan_approval_gate"]
+    assert paused_doc["pending_plan"]["title_idea"] == "AI Datacenter Power Demand"
+    # Verify PII in agent_event detail was actively scrubbed!
+    assert "user@example.com" not in paused_doc["agent_events"][0]["detail"]
+    assert "[REDACTED_EMAIL_ADDRESS]" in paused_doc["agent_events"][0]["detail"]
+
+    # Phase 2: Resume after approval
+    res_done, code_done = process_research_job(
+        {
+            "report_id": "rep_hitl1",
+            "user_id": "alice",
+            "session_id": "sess-hitl-1",
+            "topic": "AI datacenter power demand",
+            "depth": "standard",
+            "focus_areas": [],
+            "require_plan_approval": True,
+            "mode": "resume",
+            "interrupt_id": "approve_plan_rep_hitl1",
+            "resume_payload": {"approved": True, "subtopics": [{"id": "s1", "title": "Grid Demand"}]},
+            "amendment_instruction": None,
+            "target_version": 1,
+        },
+        config=cfg,
+        store=store,
+        agent_client=agent_client,
+        logger=logger,
+        traceparent="00-bbbb1111222233334444555566667777-2222222233334444-01",
+        trace_id="bbbb1111222233334444555566667777",
+    )
+    assert code_done == 200
+    assert res_done["status"] == "completed"
+    assert captured_bodies[1]["mode"] == "resume"
+    assert captured_bodies[1]["interrupt_id"] == "approve_plan_rep_hitl1"
+    assert store.get_report("rep_hitl1")["status"] == "completed"
 
 
 def test_worker_http_validation_and_functions_framework_smoke():

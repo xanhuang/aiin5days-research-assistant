@@ -8,7 +8,10 @@ Submit any complex research question — from corporate fundamental analysis to 
 
 ## Key Features
 
-- **Autonomous Parallel Deep Research & Live Agent Delegation Visualizer**: Decomposes complex prompts into 3–5 focused sub-topics investigated concurrently by isolated Google Search–grounded sub-agents (`max_concurrency=5`, retry-protected). While research runs, a sticky right-side **Multi-Agent Orchestration & Delegation Visualizer** (`AgentDelegationGraph.tsx` + `AgentDelegationPanel.tsx`) renders an animated ADK v2 SVG delegation graph (curved animated fan-out arrows to parallel sub-agents, active pulse rings, emerald completion checks, amber `revise` → `Refiner` loop), an interactive Node Inspector, and a real-time chronological delegation feed (`active_nodes`, `review_iteration`, `agent_events`).
+- **Autonomous Parallel Deep Research & Live Agent Delegation Visualizer**: Decomposes complex prompts into 3–5 focused sub-topics investigated concurrently by isolated Google Search–grounded sub-agents (`max_concurrency=5`, retry-protected). While research runs, a sticky right-side **Multi-Agent Orchestration & Delegation Visualizer** (`AgentDelegationGraph.tsx` + `AgentDelegationPanel.tsx`) renders an animated ADK v2 SVG delegation graph (curved animated fan-out arrows to parallel sub-agents, HITL Plan Approval node, active pulse rings, emerald completion checks, amber `revise` → `Refiner` loop), an interactive Node Inspector, and a real-time chronological delegation feed (`active_nodes`, `review_iteration`, `agent_events`).
+- **Human-in-the-Loop (HITL) Plan Confirmation Gate**: Built on ADK v2 `ResumabilityConfig(is_resumable=True)` and native `RequestInput` interrupts (`plan_approval_gate`). When `Review Plan` is enabled (default On), execution cleanly pauses after the Planner emits sub-topics so the researcher can inspect, edit, remove, or add sub-topics and steering notes before clicking **Approve & Launch Sub-Agents →** (or **Cancel**).
+- **Guided Tool Error Recovery & Active Cloud DLP PII Redaction**: Dedicated ADK `BasePlugin` middleware intercepts tool/model errors and returns structured `error_recoverable` recovery instructions directly to the LLM (`GuidedToolErrorRecoveryPlugin`), while `PiiRedactionPlugin` powered by **Google Cloud DLP** (`dlp.googleapis.com`, `roles/dlp.user`) + deterministic regex fallback scrubs emails, phones, SSNs, cards, IPs, and tokens before writing to Vertex AI Memory Bank, Cloud Logging, or OpenTelemetry spans.
+- **Automated Golden Dataset Evaluation Harness (`./eval.sh`)**: 7-scenario ADK-compatible golden evaluation suite (`agent/tests/eval/`) covering equity analysis, historical synthesis, tech surveys, amendments, HITL pause/edit/resume, guided tool error recovery, and zero-PII leakage — runnable offline (`./eval.sh --mode offline`) or live against Vertex AI (`./eval.sh --mode live`).
 - **Interactive Infographic Reports**: Editorial light-theme reports featuring executive summaries, impact-coded key takeaways, KPI stat cards with deltas/trends, interactive **Recharts** visualizations (`bar`, `line`, `area`, `pie`, `composed`), chronological milestone timelines, sortable/filterable comparison tables, sticky table of contents, and clickable inline `[n]` citation drawers linking back to real grounded Google Search sources.
 - **Publication-Quality PDF Export**: Server-side **WeasyPrint** generator renders multi-page editorial PDFs with sharp inline SVG vector charts generated directly from the report's quantitative data, stored in GCS and served via direct stream or V4 signed URL.
 - **Versioned History & Iterative Amendments**: Every research report is persisted in Firestore with full version history (`v1`, `v2`, …). Submit follow-up instructions (e.g., *"Add a 5-year valuation DCF sensitivity table"*) from the docked **Amend This Report** bar to create new grounded versions while keeping earlier versions switchable.
@@ -19,8 +22,12 @@ Submit any complex research question — from corporate fundamental analysis to 
 
 ## Screenshots (Live Production UI)
 
-### 1. Live Ongoing Research & Right-Side Multi-Agent Delegation Graph
-Watch the ADK v2 orchestrator fan out dynamically across parallel sub-topic researchers in real time, with animated delegation edges, active pulse indicators, an interactive Node Inspector, and a chronological Live Delegation Feed:
+### 1. Human-in-the-Loop (HITL) Plan Approval Gate & Live Multi-Agent Delegation Graph
+When **Review Plan** is enabled (default On), ADK v2 `plan_approval_gate` pauses cleanly via native `RequestInput` so researchers can inspect, edit, add/remove sub-topics, and add steering notes before launching parallel sub-agents:
+
+![Human-in-the-Loop Research Plan Approval Gate with ADK v2 Delegation Graph](docs/screenshots/02b-hitl-plan-approval.png)
+
+Once approved, the ADK v2 orchestrator fans out dynamically across parallel sub-topic researchers in real time, with animated delegation edges, active pulse indicators, an interactive Node Inspector, and a chronological Live Delegation Feed:
 
 ![Live Ongoing Research with Right-Side Multi-Agent Delegation Graph](docs/screenshots/02-live-agent-delegation.png)
 
@@ -100,6 +107,7 @@ flowchart TB
 | **Object Storage** | Cloud Storage (`-research-reports`, `-functions-source`, `-agent-staging`) | `us-central1` | Uniform bucket-level access, `public_access_prevention = enforced`, `force_destroy = true` |
 | **Container Registry** | Artifact Registry (`research-assistant` Docker repo) | `us-central1` | Cloud Build pushes immutable tagged images (+ `:latest`); last 10 retained |
 | **Observability** | Cloud Trace + Cloud Logging + Cloud Monitoring (**No BigQuery**) | Project-wide | Native OTel export, log-based metrics, custom 8-tile Monitoring dashboard |
+| **PII Protection** | Cloud DLP (`dlp.googleapis.com`, Sensitive Data Protection) | Project-wide | `roles/dlp.user` granted to `agent_runtime_sa`, `api_fn_sa`, `worker_fn_sa`; `ENABLE_CLOUD_DLP=true` |
 
 ---
 
@@ -107,18 +115,20 @@ flowchart TB
 
 ### 1. Tool & Interface Design
 - **Isolated Grounded Search Agents**: ADK's native `google_search` grounding tool runs inside dedicated search-only `LlmAgent` nodes (`prelim_researcher`, per-subtopic researchers, and `refiner`) and is never mixed with custom `FunctionTool`s or Pydantic `output_schema` on the same agent, preserving automatic function calling and Vertex AI grounding metadata.
+- **Guided Tool Error Recovery (`agent/app/plugins/tool_error_recovery.py`)**: `GuidedToolErrorRecoveryPlugin(BasePlugin)` attaches globally on `App(plugins=[...])` with `on_tool_error_callback`, `after_tool_callback`, and `on_model_error_callback`. Whenever a tool raises an exception or returns an empty/error payload, the plugin intercepts it and returns a structured JSON recovery contract **directly to the LLM** (`status: "error_recoverable"`, `tool_name`, `error_category`, PII-redacted `error_message`, `attempt`/`max_attempts`, actionable `recovery_instructions`, and `fallback_action`) so the model self-corrects cleanly instead of crashing or hallucinating.
 - **Deterministic Citation Extraction & Ranking**: An `after_model_callback` (`agent/app/citations.py`) extracts real titles, URLs, domains, and snippets from Gemini `grounding_metadata`, deduplicates URLs, and ranks the top 35 highest-signal unique citations (`select_top_citations`, max 3 per domain) into sequential `[1]`, `[2]`, … citations wired across KPIs, charts, timelines, tables, and prose.
 - **Strict Typed Contracts**: Every stage boundary is enforced via Pydantic v2 schemas (`ResearchPlan`, `SubTopicFindings`, `InfographicReport`, `ReviewDecision`, `AgentDelegationEvent`) mirrored in TypeScript (`web/src/types/research.ts`).
-- **Dual-Mode Agent Runtime HTTP Interface**: `agent/app/fast_api_app.py` serves both the native ADK / Reasoning Engine surface (`/run_sse`, `/api/reasoning_engine`, `/api/stream_reasoning_engine`) and a streaming `POST /research/run?stream=true` NDJSON endpoint reachable through Agent Runtime's `/api` passthrough.
-- **Decoupled REST BFF (13 Endpoints)**: `functions/api` serves `/api/health`, `POST /api/research` (`202 Accepted` in <300 ms), `POST /api/reports/{id}/amend`, `GET /api/reports`, `GET /api/reports/{id}`, `GET /api/reports/{id}/versions/{v}`, `GET /api/reports/{id}/pdf?version={n}&mode=stream|url`, `DELETE /api/reports/{id}`, `GET /api/memory`, and `GET /api/observability/{metrics,traces,traces/{trace_id},logs}`.
+- **Dual-Mode Agent Runtime HTTP Interface**: `agent/app/fast_api_app.py` serves both the native ADK / Reasoning Engine surface (`/run_sse`, `/api/reasoning_engine`, `/api/stream_reasoning_engine`) and a streaming `POST /research/run?stream=true` NDJSON endpoint supporting `mode="new"|"amend"|"resume"` and `require_plan_approval`.
+- **Decoupled REST BFF (14 Endpoints)**: `functions/api` serves `/api/health`, `POST /api/research` (`202 Accepted` in <300 ms, accepts `require_plan_approval`), `POST /api/reports/{id}/approve` (HITL confirm/edit/cancel), `POST /api/reports/{id}/amend`, `GET /api/reports`, `GET /api/reports/{id}`, `GET /api/reports/{id}/versions/{v}`, `GET /api/reports/{id}/pdf?version={n}&mode=stream|url`, `DELETE /api/reports/{id}`, `GET /api/memory`, and `GET /api/observability/{metrics,traces,traces/{trace_id},logs}`.
 
-### 2. Context & Memory
+### 2. Context, Memory & Active PII Redaction
 - **Short-Term Conversational & Workflow Context**: Runs on `VertexAiSessionService` in GCP (automatic fallback to `InMemorySessionService` locally) using Vertex AI–compliant hyphenated session IDs (`sess-...`), paired with `EventsCompactionConfig` (plus optional `ContextCacheConfig` via `ENABLE_CONTEXT_CACHE=true`).
 - **Long-Term Researcher Memory (Vertex AI Memory Bank)**: Terraform provisions `context_spec.memory_bank_config` on the Reasoning Engine (`gemini-helium` @ `global`, `text-embedding-005`, 90-day TTL). At runtime, `VertexAiMemoryBankService` + `PreloadMemoryTool` recalls user preferences during `memory_recaller`, and an `after_agent_callback` persists newly learned preferences via `add_session_to_memory()`.
-- **Multi-Version Document State**: Firestore stores both the live `research_reports/{report_id}` summary/progress document (using `pending_version` during amendments so failed runs never overwrite `current_version`) and immutable snapshots under `research_reports/{report_id}/versions/v{n}`.
+- **Active PII Redaction (Google Cloud DLP + Deterministic Fallback)**: `agent/app/pii_redactor.py` (and standalone modules in `functions/api/pii_redactor.py` and `functions/worker/pii_redactor.py`) de-identifies `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD_NUMBER`, `US_SOCIAL_SECURITY_NUMBER`, `IP_ADDRESS`, `PASSPORT`, `GCP_API_KEY`, and `AUTH_TOKEN` into `[REDACTED_<INFO_TYPE>]` via **Google Cloud DLP (`dlp_v2.DlpServiceClient.deidentify_content`)** when `ENABLE_CLOUD_DLP=true`, with a fast deterministic regex fallback for offline tests and timeouts. `PiiRedactionPlugin(BasePlugin)` scrubs prompts and events **before** Vertex AI Memory Bank persistence and sanitizes all structured JSON logs, OpenTelemetry span attributes, and API responses.
+- **Multi-Version Document State**: Firestore stores both the live `research_reports/{report_id}` summary/progress document (including `pending_plan`, `hitl_interrupt_id`, `approval_decision`, and `pending_version` during amendments so failed runs never overwrite `current_version`) and immutable snapshots under `research_reports/{report_id}/versions/v{n}`.
 
-### 3. Orchestration & Logic (ADK v2 Graph Workflow)
-The core research engine (`agent/app/agent.py`) is built with the **Google ADK v2 Graph `Workflow` API** (`Workflow`, `@node`, `JoinNode`, `parallel_worker=True`, `Event(output=..., route=..., state=...)`, and `RetryConfig`):
+### 3. Orchestration & Logic (ADK v2 Graph Workflow + HITL Gate)
+The core research engine (`agent/app/agent.py`) is built with the **Google ADK v2 Graph `Workflow` API** (`Workflow`, `@node`, `JoinNode`, `parallel_worker=True`, `Event(output=..., route=..., state=...)`, `RetryConfig`, and `ResumabilityConfig(is_resumable=True)` + `RequestInput`):
 
 ```mermaid
 flowchart LR
@@ -127,18 +137,20 @@ flowchart LR
     B1 --> J["JoinNode: initial_context_join"]
     B2 --> J
     J --> P["3. prepare_plan & planner (ResearchPlan)"]
-    P --> D["4. split_subtopics (@node)"]
-    D --> E["5. subtopic_researcher_worker (parallel_worker=True, x3-5, RetryConfig=3)"]
-    E --> F["6. collect_findings (Fan-In & Citation Ranking)"]
-    F --> G["7. consolidator & normalize_report (InfographicReport)"]
-    G --> H["8. reviewer (ReviewDecision 0-10)"]
-    H --> I{"9. route_review"}
-    I -->|"revise & within budget"| R["10. refiner (Targeted google_search)"]
+    P --> G0{"4. plan_approval_gate (HITL RequestInput)"}
+    G0 -->|"awaiting_approval / edit / approve"| D["5. split_subtopics (@node)"]
+    D --> E["6. subtopic_researcher_worker (parallel_worker=True, x3-5, RetryConfig=3)"]
+    E --> F["7. collect_findings (Fan-In & Citation Ranking)"]
+    F --> G["8. consolidator & normalize_report (InfographicReport)"]
+    G --> H["9. reviewer (ReviewDecision 0-10)"]
+    H --> I{"10. route_review"}
+    I -->|"revise & within budget"| R["11. refiner (Targeted google_search)"]
     R --> G
-    I -->|"approve or cap reached"| K["11. publisher (SVG + WeasyPrint PDF + GCS + Firestore)"]
+    I -->|"approve or cap reached"| K["12. publisher (SVG + WeasyPrint PDF + GCS + Firestore)"]
 ```
 
-- **Real-Time Multi-Agent Delegation Telemetry**: `agent/app/progress_store.py` emits thread-safe `active_nodes`, `review_iteration`, and chronological `agent_events` (capped to the latest 40 handoffs across `delegate`, `search`, `memory`, `join`, `synthesize`, `review`, `refine`, `publish`) over both NDJSON streaming and Firestore so the sticky right-side `AgentDelegationPanel` animates live delegation handoffs and parallel sub-agent progress in real time.
+- **Human-in-the-Loop (HITL) Plan Approval Pause & Resume**: When `require_plan_approval=True`, `plan_approval_gate` persists `pending_plan` and `hitl_interrupt_id` to Firestore, sets `status="awaiting_approval"`, emits an `awaiting_approval` NDJSON frame, and yields ADK's native `RequestInput` interrupt. Once the user approves (optionally editing/adding/removing sub-topics or attaching steering notes) via `POST /api/reports/{id}/approve`, `research-worker` resumes with `mode="resume"` and `resume_payload` (surviving container scale-to-zero cleanly while preserving Vertex AI Session continuity) and fans out across the approved parallel sub-agents.
+- **Real-Time Multi-Agent Delegation Telemetry**: `agent/app/progress_store.py` emits thread-safe `active_nodes`, `review_iteration`, and chronological `agent_events` (capped to the latest 40 handoffs across `delegate`, `search`, `memory`, `approval`, `join`, `synthesize`, `review`, `refine`, `publish`) over both NDJSON streaming and Firestore so the sticky right-side `AgentDelegationPanel` animates live delegation handoffs, HITL status, and parallel sub-agent progress in real time.
 - **Bounded Quality Loop & Latency Controls**: Search, planning, extraction, and review agents use `ThinkingConfig(thinking_level=LOW)` while `consolidator` uses full reasoning. `route_review` caps `standard` depth at 1 revision loop (`comprehensive` at 2) plus a 360s wall-clock deadline guard (`MAX_REVIEW_ELAPSED_SECONDS=360`), guaranteeing completion well inside the 900s Agent Runtime gateway timeout.
 - **Resilient Gemini 4 Helium Configuration**: Agent Runtime, Sessions, and Memory Bank run in `us-central1` (`GCP_REGION` / `GOOGLE_CLOUD_LOCATION`), while `build_gemini_model()` pins Vertex AI Gemini 4 Helium calls to `global` (`GEMINI_MODEL_LOCATION=global`) with `HttpRetryOptions` exponential backoff (`attempts=6`, `429`/`5xx`).
 
@@ -149,9 +161,10 @@ Observability relies strictly on **Cloud Trace, Cloud Logging, and Cloud Monitor
 - **Cloud Monitoring & Logging IaC**: `infra/terraform/observability.tf` creates log-based metrics (`research_assistant_runs_completed`, `research_assistant_errors`) and a custom 8-tile **Cloud Monitoring Dashboard** tracking Agent Runtime throughput/latency, Memory Bank retrievals/mutations, Cloud Functions latency/memory, and Cloud Tasks dispatch health.
 - **In-App Observability Console**: `GET /api/observability/metrics`, `/traces`, `/traces/{trace_id}`, and `/logs` merge live GCP Cloud Trace / Cloud Logging / Cloud Monitoring API data with rich ADK span attributes directly in the UI.
 
-### 5. Infrastructure & Deployment Lifecycle
-- **Modular Terraform (`infra/terraform/`)**: Uses `hashicorp/google` (`~> 8.0`) and `hashicorp/google-beta` (`~> 8.0`) to provision all 17 GCP APIs, 4 least-privilege service accounts (+ Vertex AI Reasoning Engine service agent bindings), 3 GCS buckets (`force_destroy = true`), Firestore database + composite index, Artifact Registry Docker repo, Vertex AI Agent Runtime (`deletion_policy = "FORCE"`, `memory_bank_config`, `lifecycle.ignore_changes` on container/source/deployment/agent_card specs to avoid drift), Cloud Tasks queue, both 2nd-gen Cloud Functions, Firebase Hosting site, and Cloud Monitoring/Logging resources.
-- **Idempotent Lifecycle Scripts (`./deploy.sh` & `./destroy.sh`)**: Powered purely by Application Default Credentials (ADC — zero interactive `gcloud auth login` or `firebase login` required). `./deploy.sh` handles end-to-end Cloud Functions packaging, Cloud Build container builds, Terraform apply, Agent Runtime container rollouts, Firebase Hosting & Firestore Rules REST API deployment, and `/api/health` verification; `./destroy.sh` tears everything down cleanly including Cloud Tasks purges, bucket emptying, force-deleting Agent Runtime engines, and teardown verification.
+### 5. Infrastructure, Evaluation & Deployment Lifecycle
+- **Modular Terraform (`infra/terraform/`)**: Uses `hashicorp/google` (`~> 8.0`) and `hashicorp/google-beta` (`~> 8.0`) to provision all 18 GCP APIs (including `dlp.googleapis.com`), 4 least-privilege service accounts (`roles/dlp.user` + Vertex AI Sessions/Memory/Reasoning Engine service agent bindings), 3 GCS buckets (`force_destroy = true`), Firestore database + composite index, Artifact Registry Docker repo, Vertex AI Agent Runtime (`deletion_policy = "FORCE"`, `memory_bank_config`, `ENABLE_CLOUD_DLP=true`, `lifecycle.ignore_changes` on container/source/deployment/agent_card specs to avoid drift), Cloud Tasks queue, both 2nd-gen Cloud Functions, Firebase Hosting site, and Cloud Monitoring/Logging resources.
+- **Automated Golden Dataset Evaluation (`./eval.sh` & `agent/tests/eval/`)**: Executes a 7-scenario ADK-compatible golden dataset (`datasets/research_golden.evalset.json` + `datasets/golden_cases.json`) against configured pass/fail regression thresholds in `eval_config.yaml` (`tool_trajectory_avg_score`, `rubric_based_final_response_quality_v1`, `hallucinations_v1`, `safety_v1`, `schema_validity`, `citation_grounding`, `pii_zero_leakage`, `hitl_gate_compliance`, `tool_error_recovery`). Supports both deterministic offline CI regression (`./eval.sh --mode offline`) and live Vertex AI LLM-as-a-Judge runs (`./eval.sh --mode live`).
+- **Idempotent Lifecycle Scripts (`./deploy.sh` & `./destroy.sh`)**: Powered purely by Application Default Credentials (ADC — zero interactive `gcloud auth login` or `firebase login` required). `./deploy.sh` handles end-to-end Cloud Functions packaging, Cloud Build container builds, Terraform apply, Agent Runtime container & env rollouts, Firebase Hosting & Firestore Rules REST API deployment, and `/api/health` verification; `./destroy.sh` tears everything down cleanly including Cloud Tasks purges, bucket emptying, force-deleting Agent Runtime engines, and teardown verification.
 
 ---
 
@@ -161,25 +174,30 @@ Observability relies strictly on **Cloud Trace, Cloud Logging, and Cloud Monitor
 aiin5days-research-assistant/
 ├── agent/                          # ADK v2 Python multi-agent system & PDF generator
 │   ├── app/
-│   │   ├── agent.py                # ADK v2 Graph Workflow (11 nodes + parallel workers)
+│   │   ├── agent.py                # ADK v2 Graph Workflow (12 nodes + HITL gate + parallel workers)
 │   │   ├── fast_api_app.py         # FastAPI entrypoint (port 8080, /research/run, ADK routes)
 │   │   ├── config.py               # Env config + Gemini 4 Helium (global) + HttpRetryOptions
 │   │   ├── services.py             # Vertex AI Sessions, Memory Bank & GCS Artifact wiring
+│   │   ├── pii_redactor.py         # Google Cloud DLP + deterministic regex PII scrubber
+│   │   ├── plugins/
+│   │   │   ├── tool_error_recovery.py  # GuidedToolErrorRecoveryPlugin (structured LLM recovery)
+│   │   │   └── pii_redaction.py        # PiiRedactionPlugin (Memory Bank, logs & spans)
 │   │   ├── schemas.py              # Canonical Pydantic v2 schemas (InfographicReport, etc.)
 │   │   ├── citations.py            # Grounding metadata extraction & top-35 citation ranking
-│   │   ├── progress_store.py       # Live Firestore progress, active_nodes & agent_events stream
+│   │   ├── progress_store.py       # Live Firestore progress, HITL plan, active_nodes & agent_events
 │   │   ├── svg_charts.py           # Vector SVG chart generator (bar, line, area, pie, composed)
 │   │   ├── pdf_generator.py        # Editorial HTML/CSS + WeasyPrint PDF renderer
-│   │   └── observability.py        # ADK BasePlugin span recorder & structured JSON logger
+│   │   └── observability.py        # ADK BasePlugin span recorder & PII-scrubbed JSON logger
 │   ├── Dockerfile                  # Python 3.13 slim + WeasyPrint Pango/Cairo libs + uvicorn
 │   ├── pyproject.toml
-│   └── tests/                      # 20 unit tests (pytest)
+│   └── tests/
+│       └── eval/                   # 7-scenario ADK golden dataset, eval_config.yaml & run_eval.py
 ├── functions/                      # 2nd-Gen Python Cloud Functions backend
-│   ├── api/                        # Public REST BFF (entrypoint: api, 13 endpoints)
-│   ├── worker/                     # Private Cloud Tasks async worker (entrypoint: worker)
-│   ├── dev_server.py               # Local full-stack API + worker + animated demo server (:8081)
+│   ├── api/                        # Public REST BFF (entrypoint: api, 14 endpoints + Cloud DLP)
+│   ├── worker/                     # Private Cloud Tasks async worker (new/amend/resume + DLP)
+│   ├── dev_server.py               # Local full-stack API + worker + HITL/delegation demo (:8081)
 │   ├── pyproject.toml
-│   └── tests/                      # 26 unit tests (pytest)
+│   └── tests/                      # Unit & integration tests (pytest)
 ├── web/                            # React 19 + TypeScript + Tailwind v4 + Recharts SPA
 │   ├── src/
 │   │   ├── api/client.ts           # Typed /api/** client
@@ -205,6 +223,7 @@ aiin5days-research-assistant/
 │   └── screenshots/                # Live production UI screenshots referenced in README
 ├── deploy.sh                       # One-command full-stack GCP + Firebase deployment
 ├── destroy.sh                      # One-command clean resource teardown & verification
+├── eval.sh                         # Automated golden dataset evaluation runner (offline & live)
 └── README.md
 ```
 
@@ -259,13 +278,19 @@ cd functions
 AGENT_RUNTIME_LOCAL_URL=http://localhost:8080 uv run python dev_server.py
 ```
 
-### 3. Run All Automated Checks Locally
+### 3. Run Automated Checks & Golden Dataset Evaluation Locally
 
 ```bash
-# Agent unit tests (20 tests: schemas, ADK v2 graph, delegation events, SVG + PDF)
+# Agent unit tests & golden evaluation integration tests
 (cd agent && uv sync && uv run pytest -v)
 
-# Cloud Functions unit tests (26 tests: 13 REST endpoints, worker NDJSON streaming, dev server)
+# Automated 7-scenario golden dataset evaluation harness (offline deterministic scorecard)
+./eval.sh --mode offline
+
+# Optional: Live Vertex AI LLM-as-a-Judge evaluation (requires GCP ADC)
+./eval.sh --mode live
+
+# Cloud Functions unit tests (14 REST endpoints, HITL resume, Cloud DLP, dev server)
 (cd functions && uv sync && uv run pytest -v)
 
 # Frontend TypeScript check & production bundle
@@ -273,7 +298,7 @@ AGENT_RUNTIME_LOCAL_URL=http://localhost:8080 uv run python dev_server.py
 
 # Infrastructure validation & lifecycle script syntax checks
 (cd infra/terraform && terraform init -backend=false && terraform validate && terraform fmt -check)
-bash -n deploy.sh && bash -n destroy.sh
+bash -n deploy.sh destroy.sh eval.sh
 ```
 
 ---

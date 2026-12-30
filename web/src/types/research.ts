@@ -1,6 +1,13 @@
 export type ResearchDepth = 'standard' | 'comprehensive';
 
-export type ReportStatus = 'queued' | 'running' | 'completed' | 'failed';
+export type ReportStatus =
+  | 'queued'
+  | 'running'
+  | 'researching'
+  | 'awaiting_approval'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
 
 export type StageStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
 
@@ -146,6 +153,8 @@ export interface ReportTelemetry {
   search_queries_count?: number;
   estimated_cost_usd?: number;
   model?: string;
+  pii_redactions_count?: number;
+  dlp_engine?: string;
   spans?: TraceSpan[];
 }
 
@@ -168,6 +177,7 @@ export interface ResearchReportSummary {
 
 export type AgentEventKind =
   | 'delegate'
+  | 'approval'
   | 'search'
   | 'memory'
   | 'join'
@@ -185,7 +195,29 @@ export interface AgentEvent {
   kind: AgentEventKind | string;
   label: string;
   detail: string;
-  status: 'running' | 'completed' | 'failed' | string;
+  status: 'running' | 'completed' | 'failed' | 'awaiting_approval' | string;
+}
+
+export interface PendingPlanSubtopic {
+  id: string;
+  title: string;
+  research_questions: string[];
+  suggested_visual_type?: string;
+  key_metrics_to_find?: string[];
+}
+
+export interface PendingResearchPlan {
+  title_idea?: string;
+  research_angle?: string;
+  category?: string;
+  subtopics: PendingPlanSubtopic[];
+}
+
+export interface ApprovalDecision {
+  approved: boolean;
+  notes?: string | null;
+  edited?: boolean;
+  decided_at?: string;
 }
 
 export interface ResearchReportRecord extends ResearchReportSummary {
@@ -196,6 +228,10 @@ export interface ResearchReportRecord extends ResearchReportSummary {
   pending_version?: number | null;
   trace_id?: string | null;
   amendment_instruction?: string | null;
+  require_plan_approval?: boolean;
+  hitl_interrupt_id?: string | null;
+  pending_plan?: PendingResearchPlan | null;
+  approval_decision?: ApprovalDecision | null;
   error?: string | null;
   stages: PipelineStage[];
   subtopics: SubTopicProgress[];
@@ -233,6 +269,8 @@ export interface MemoryResponse {
   user_id: string;
   source: 'vertex_memory_bank' | 'local_store' | string;
   memories: MemoryItem[];
+  pii_redacted?: boolean;
+  dlp_engine?: string;
 }
 
 export type SpanKind = 'agent' | 'llm' | 'tool' | 'node' | 'http' | 'workflow' | string;
@@ -305,6 +343,8 @@ export interface LogEntry {
 export interface LogsResponse {
   logs: LogEntry[];
   console_base_url?: string;
+  pii_redacted?: boolean;
+  dlp_engine?: string;
 }
 
 export interface MetricsTimeseriesPoint {
@@ -340,6 +380,8 @@ export interface HealthResponse {
   project_id?: string;
   region?: string;
   agent_runtime_configured?: boolean;
+  dlp_enabled?: boolean;
+  pii_redaction_engine?: string;
   mode?: 'gcp' | 'local' | string;
   timestamp?: string;
 }
@@ -349,12 +391,26 @@ export interface StartResearchRequest {
   user_id: string;
   depth: ResearchDepth;
   focus_areas?: string[];
+  require_plan_approval?: boolean;
 }
 
 export interface StartResearchResponse {
   report_id: string;
   session_id: string;
   status: ReportStatus;
+}
+
+export interface ApprovePlanRequest {
+  approved: boolean;
+  user_id?: string;
+  subtopics?: PendingPlanSubtopic[];
+  notes?: string;
+}
+
+export interface ApprovePlanResponse {
+  report_id: string;
+  status: ReportStatus;
+  resumed?: boolean;
 }
 
 export interface AmendReportRequest {
