@@ -1,0 +1,13 @@
+.venv/
+uv.lock
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+tests/
+.env
+.env.*
+*.log
+.DS_Store

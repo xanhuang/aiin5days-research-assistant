@@ -1,0 +1,68 @@
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+service-account*.json
+deployment_metadata.json
+
+# Python / uv (exclude uv.lock to keep public repo free of workstation index URLs)
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.coverage
+htmlcov/
+uv.lock
+**/uv.lock
+
+# Packaged Archives & Temporary Outputs
+*.zip
+*.log
+tmp/
+
+# Node / React / Vite (exclude package-lock.json to avoid workstation registry mirror URLs)
+node_modules/
+web/node_modules/
+web/dist/
+web/.vite/
+npm-debug.log*
+package-lock.json
+**/package-lock.json
+
+# Terraform
+.terraform/
+infra/terraform/.terraform/
+infra/terraform/.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!infra/terraform/terraform.tfvars.example
+infra/terraform/crash.log
+infra/terraform/build/
+
+# Firebase
+infra/firebase/.firebaserc
+infra/firebase/.firebase/
+infra/firebase/.firebase.deploy.*.json
+.firebase/
+firebase-debug.log
+firestore-debug.log

@@ -1,0 +1,27 @@
+# Copy this file to terraform.tfvars (gitignored) or pass flags via ./deploy.sh
+project_id = "your-gcp-project-id"
+region     = "us-central1"
+app_name   = "research-assistant"
+
+# Vertex AI Gemini 4 Helium model configuration
+gemini_model_id              = "gemini-helium"
+gemini_model_location        = "global"
+memory_bank_generation_model = "gemini-helium"
+memory_bank_embedding_model  = "text-embedding-005"
+memory_bank_ttl              = "7776000s" # 90 days
+
+# Agent Runtime scaling & sizing
+agent_min_instances = 0
+agent_max_instances = 5
+agent_cpu           = "2"
+agent_memory        = "4Gi"
+
+# Optional: set to false if the '(default)' Firestore Native DB already exists
+# in your GCP project outside of Terraform state.
+create_default_firestore_db = true
+
+# Optional: custom Firebase Hosting site ID (defaults to "<project_id>-research")
+# firebase_hosting_site_id = "your-gcp-project-id-research"
+
+# Optional: worker execution timeout (540-1800s recommended for deep research)
+worker_timeout_seconds = 900

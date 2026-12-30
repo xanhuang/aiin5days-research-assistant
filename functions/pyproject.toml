@@ -1,0 +1,43 @@
+[project]
+name = "research-assistant-functions"
+version = "0.1.0"
+description = "Cloud Functions (2nd gen) REST API and Async Research Worker for the Deep Research Assistant"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "functions-framework>=3.8.0,<4.0.0",
+    "flask>=3.0.0,<4.0.0",
+    "google-auth>=2.35.0",
+    "google-cloud-firestore>=2.19.0",
+    "google-cloud-storage>=2.18.0",
+    "google-cloud-tasks>=2.16.0",
+    "google-cloud-trace>=1.14.0",
+    "google-cloud-logging>=3.11.0",
+    "google-cloud-monitoring>=2.23.0",
+    "httpx>=0.27.0",
+    "opentelemetry-api>=1.27.0",
+    "opentelemetry-sdk>=1.27.0",
+    "opentelemetry-exporter-gcp-trace>=1.7.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v --tb=short"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["api", "worker", "dev_server"]
