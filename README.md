@@ -60,6 +60,13 @@ Merged **Cloud Trace + ADK Gantt Trace Waterfall** (111+ spans across Agent Runt
 
 ## Architecture Overview
 
+![GCP Serverless & Multi-Agent Architecture](docs/architecture.png)
+
+*Editable Draw.io source (authentic official GCP SVG icons, opens in [app.diagrams.net](https://app.diagrams.net/), VS Code Draw.io, and Draw.io Desktop): **[docs/architecture.drawio](docs/architecture.drawio)**.*
+
+<details>
+<summary>Text-Based Mermaid Architecture Flowchart</summary>
+
 ```mermaid
 flowchart TB
     User["Researcher Browser (React 19 + Recharts + Tailwind)"]
@@ -91,6 +98,8 @@ flowchart TB
     Worker -.->|"OTel Spans & Structured Logs"| Obs
     Agent -.->|"OTel Cloud Trace + Agent Telemetry"| Obs
 ```
+
+</details>
 
 ### Google Cloud Stack
 
@@ -220,6 +229,8 @@ aiin5days-research-assistant/
 │       ├── firestore.rules
 │       └── firestore.indexes.json
 ├── docs/
+│   ├── architecture.drawio         # Editable Draw.io GCP architecture diagram (official GCP SVG icons)
+│   ├── architecture.png            # High-resolution rendered GCP architecture diagram
 │   └── screenshots/                # Live production UI screenshots referenced in README
 ├── deploy.sh                       # One-command full-stack GCP + Firebase deployment
 ├── destroy.sh                      # One-command clean resource teardown & verification
